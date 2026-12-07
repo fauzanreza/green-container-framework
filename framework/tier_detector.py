@@ -11,8 +11,28 @@
 # Symmetric Hysteresis: TIER_HYSTERESIS_SAMPLES consecutive samples (default 3)
 # in either direction before a tier change commits.
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 from collections import defaultdict
+
+
+def _percentile(values: list[float], q: float) -> float:
+    if np is not None:
+        return float(np.percentile(values, q))
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(s[0])
+    pos = (q / 100.0) * (n - 1)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return float(s[lo] + frac * (s[hi] - s[lo]))
 from .config import (
     TIER_WINDOW,
     COLD_START_SAMPLES,
@@ -50,8 +70,8 @@ class TierDetector:
         if total_samples < COLD_START_SAMPLES:
             return 2  # Fallback Tier 2 (Balanced)
 
-        p50 = float(np.percentile(window, 50))
-        p95 = float(np.percentile(window, 95))
+        p50 = _percentile(window, 50)
+        p95 = _percentile(window, 95)
 
         # Guard: hindari division by zero saat idle
         if p50 <= 0:
@@ -105,8 +125,8 @@ class TierDetector:
             return {"p50": 0.0, "p95": 0.0, "spike_ratio": 0.0,
                     "samples": len(window), "short_ratio": 0.0}
 
-        p50 = float(np.percentile(window, 50))
-        p95 = float(np.percentile(window, 95))
+        p50 = _percentile(window, 50)
+        p95 = _percentile(window, 95)
         ratio = (p95 / p50) if p50 > 0 else 0.0
 
         return {

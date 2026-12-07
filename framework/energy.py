@@ -9,6 +9,67 @@
 #   P_total(t) = P_cpu(t) + P_dram(t)
 # Carbon conversion explicitly removed as per Batasan Penelitian (PRD §1.6)
 
+import os
+
+
+def read_rapl_max_range_uj(rapl_dir: str = None) -> int:
+    """
+    Read max_energy_range_uj from Intel RAPL sysfs.
+    Checks standard sysfs locations if rapl_dir is not provided.
+    Falls back to 65536000000 uJ (~65.536 GJ, typical Haswell/Skylake 32-bit MSR range)
+    only if sysfs is unavailable.
+    """
+    candidates = []
+    if rapl_dir:
+        candidates.append(os.path.join(rapl_dir, "max_energy_range_uj"))
+    candidates.extend([
+        "/sys/class/powercap/intel-rapl:0/max_energy_range_uj",
+        "/sys/class/powercap/intel-rapl/intel-rapl:0/max_energy_range_uj",
+        "/sys/devices/virtual/powercap/intel-rapl/intel-rapl:0/max_energy_range_uj",
+    ])
+    for path in candidates:
+        try:
+            if os.path.exists(path) and os.access(path, os.R_OK):
+                with open(path, "r") as f:
+                    val = int(f.read().strip())
+                    if val > 0:
+                        return val
+        except (OSError, ValueError):
+            continue
+    return 65_536_000_000
+
+
+def compute_rapl_delta_uj(start_uj: int, end_uj: int, max_energy_range_uj: int = None) -> int:
+    """
+    Compute RAPL energy counter delta in microjoules, handling counter wrap-around.
+    If end_uj < start_uj:
+        delta = (max_energy_range_uj - start_uj) + end_uj
+    """
+    start_val = int(start_uj)
+    end_val = int(end_uj)
+    if end_val >= start_val:
+        return end_val - start_val
+    max_range = int(max_energy_range_uj) if max_energy_range_uj is not None else read_rapl_max_range_uj()
+    if max_range <= start_val:
+        # Guard against misconfigured range smaller than counter value
+        return end_val
+    return (max_range - start_val) + end_val
+
+
+def compute_energy_per_request_mj(target_kwh: float, rps: float, duration_s: float) -> float:
+    """
+    Energy per request in millijoules (mJ/req):
+        E_req_J  = (target_kwh * 3.6e6) / (rps * duration_s)
+        E_req_mJ = E_req_J * 1000.0
+    Returns 0.0 if total requests <= 0.
+    """
+    total_reqs = float(rps) * float(duration_s)
+    if total_reqs <= 0.0:
+        return 0.0
+    e_req_j = (float(target_kwh) * 3.6e6) / total_reqs
+    return round(e_req_j * 1000.0, 6)
+
+
 def estimate_power(cpu_percent: float, p_idle: float, p_max: float,
                     hw_power: float = None, cpu_count: int = 1,
                     is_frozen: bool = False,

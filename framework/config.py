@@ -47,6 +47,14 @@ P_DRAM_WATTS_PER_GB      = float(os.getenv("HECF_P_DRAM_WATTS_PER_GB", 0.38))
 # PRD §4.1 Layer 3C: "fine-tune Guardrail threshold sensitivity ahead of time"
 PRE_WARNING_MARGIN       = float(os.getenv("HECF_PRE_WARNING_MARGIN", 5.0))
 
+# === Pre-emptive Scale-Up Bounds (Layer 3 → 4 arbitration) ===
+# Prevents PREEMPTIVE_SCALEUP from starving Tier 1 (AGGRESSIVE) / Tier 2 (BALANCED).
+# Requires rising-edge derivative (0.5 < dEMA/dt <= 5.0), max 2 consecutive cycles, plus cooldown.
+PREEMPTIVE_MAX_CYCLES      = int(os.getenv("HECF_PREEMPTIVE_MAX_CYCLES", 2))
+PREEMPTIVE_COOLDOWN_CYCLES = int(os.getenv("HECF_PREEMPTIVE_COOLDOWN_CYCLES", 3))
+PREEMPTIVE_DERIV_MIN       = float(os.getenv("HECF_PREEMPTIVE_DERIV_MIN", 0.5))
+PREEMPTIVE_DERIV_MAX       = float(os.getenv("HECF_PREEMPTIVE_DERIV_MAX", 5.0))
+
 # === Container Shaping (Layer 4) ===
 CPU_PERIOD               = 100000
 STATIC_CAP_CPU_PERCENT   = float(os.getenv("HECF_STATIC_CAP_CPU_PERCENT", 80.0))
@@ -80,6 +88,9 @@ SECURITY_ENABLED         = os.getenv("HECF_SECURITY_ENABLED", "true").lower() ==
 MICRO_FREEZE_ENABLED     = os.getenv("HECF_MICRO_FREEZE_ENABLED", "true").lower() == "true"
 MICRO_FREEZE_IDLE_TRIGGER_S  = float(os.getenv("HECF_MICRO_FREEZE_IDLE_S", 0.8))
 MICRO_FREEZE_MAX_DURATION_MS = float(os.getenv("HECF_MICRO_FREEZE_MAX_MS", 1000.0))
+# Timer mode: "async_timer" (non-blocking sub-second threading.Timer thaw at max_freeze_duration_ms)
+# or "tick_based" (thaw evaluated only on the main polling tick).
+MICRO_FREEZE_TIMER_MODE      = os.getenv("HECF_MICRO_FREEZE_TIMER_MODE", "async_timer").lower()
 
 # === TCP Backlog (Layer 4 ext, §10.5) ===
 SOMAXCONN_MIN_HEADROOM   = int(os.getenv("HECF_SOMAXCONN_MIN", 4096))

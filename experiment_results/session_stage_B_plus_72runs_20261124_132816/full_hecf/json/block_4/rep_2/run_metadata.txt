@@ -1,0 +1,9 @@
+Run ID       : rep2_b4_r40_full_hecf
+Run Index    : 40 / 72
+Mode         : full_hecf
+Workload     : json (bench-json)
+Block        : 4 / 6
+Replication  : 2 / 3
+Phase Dur    : 4m (4 phases: Idle, Steady, Microburst, Overload)
+Started At   : 2026-11-25 00:12:42
+Finished At  : 2026-11-25 00:28:54

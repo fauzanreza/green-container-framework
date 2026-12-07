@@ -2,8 +2,17 @@ services:
   hecf:
     build: .
     container_name: hecf
-    privileged: true
+    # CIS Docker Benchmark v1.8.0: Avoid --privileged; grant minimum Linux capabilities
+    # required for cgroups v2 shaping, micro-freezing, and /proc/<pid> inspection.
     pid: host
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - SYS_RESOURCE
+      - SYS_PTRACE
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /sys/fs/cgroup:/sys/fs/cgroup:rw
@@ -32,8 +41,21 @@ services:
     container_name: hecf-dashboard
     # Gunicorn: 1 worker × 2 threads — lightweight dashboard needs minimal concurrency
     command: ["gunicorn", "--bind", "0.0.0.0:8092", "--workers", "1", "--threads", "2", "--timeout", "60", "dashboard:app"]
+    # CIS / OWASP: Bind to 127.0.0.1 by default (expose externally only via TLS reverse proxy / VPN)
     ports:
-      - "8092:8092"
+      - "${DASHBOARD_BIND_ADDR:-127.0.0.1}:8092:8092"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - HECF_DASHBOARD_PUBLIC_READ=${HECF_DASHBOARD_PUBLIC_READ:-true}
+      - HECF_MFA_REQUIRED=${HECF_MFA_REQUIRED:-true}
+      - HECF_ADMIN_USER=${HECF_ADMIN_USER:-admin}
+      - HECF_ADMIN_PASSWORD=${HECF_ADMIN_PASSWORD:-hecf-admin-change-me}
+      - HECF_ADMIN_TOTP_SECRET=${HECF_ADMIN_TOTP_SECRET:-JBSWY3DPEHPK3PXP}
+      - HECF_VIEWER_USER=${HECF_VIEWER_USER:-viewer}
+      - HECF_VIEWER_PASSWORD=${HECF_VIEWER_PASSWORD:-hecf-viewer-change-me}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro  # Read-only: list containers for modal suggestions
       - ./metrics.csv:/app/metrics.csv:ro
@@ -41,6 +63,7 @@ services:
       - ./priority_map.json:/app/priority_map.json
       - ./targets.json:/app/targets.json             # Read + write from dashboard UI
       - ./discovered_containers.json:/app/discovered_containers.json:ro  # Read-only: written by engine
+      - ./dashboard_audit.log:/app/dashboard_audit.log
       - /proc/cpuinfo:/proc/cpuinfo:ro
       - /proc/meminfo:/proc/meminfo:ro
       - /proc/stat:/proc/stat:ro

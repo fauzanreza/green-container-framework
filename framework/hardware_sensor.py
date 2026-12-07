@@ -68,23 +68,24 @@ class PowerSensor:
                     self.last_time = now
                     return 0.0
                 if joules < self.last_joules:
-                    # Counter wrapped: unwrap with max_energy_range_uj
+                    # Counter wrapped: unwrap using max_energy_range_uj -> (max_range - last) + current
                     try:
                         rng_path = os.path.join(os.path.dirname(self.sensor_path), "max_energy_range_uj")
                         with open(rng_path) as rf:
-                            joules += int(rf.read().strip()) / 1_000_000.0
+                            max_range_j = int(rf.read().strip()) / 1_000_000.0
+                        delta_j = (max_range_j - self.last_joules) + joules
                     except Exception:
                         self.last_joules = joules
                         self.last_time = now
                         return 0.0
-                    
-                delta_j = joules - self.last_joules
+                else:
+                    delta_j = joules - self.last_joules
+
                 delta_t = now - self.last_time
-                
                 self.last_joules = joules
                 self.last_time = now
-                
-                if delta_t > 0:
+
+                if delta_t > 0 and delta_j >= 0:
                     return delta_j / delta_t
                 return 0.0
         except Exception as e:

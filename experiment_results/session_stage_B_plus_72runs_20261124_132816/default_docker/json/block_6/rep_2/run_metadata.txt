@@ -1,0 +1,9 @@
+Run ID       : rep2_b6_r45_default_docker
+Run Index    : 45 / 72
+Mode         : default_docker
+Workload     : json (bench-json)
+Block        : 6 / 6
+Replication  : 2 / 3
+Phase Dur    : 4m (4 phases: Idle, Steady, Microburst, Overload)
+Started At   : 2026-11-25 01:35:17
+Finished At  : 2026-11-25 01:51:29

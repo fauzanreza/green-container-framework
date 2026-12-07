@@ -51,12 +51,48 @@ else
 fi
 echo "[INFO] Direktori Sesi Eksperimen : $RESULTS_DIR"
 
-# Deteksi path RAPL (baca via docker exec hecf karena container hecf privileged dan tidak butuh prompt sudo)
+# Deteksi path RAPL (baca via docker exec hecf atau langsung dari host sysfs)
 read_rapl() {
     docker exec hecf cat /sys/class/powercap/intel-rapl:0/energy_uj 2>/dev/null \
         || docker exec hecf cat /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj 2>/dev/null \
         || cat /sys/class/powercap/intel-rapl:0/energy_uj 2>/dev/null \
         || echo "0"
+}
+
+read_rapl_max_range() {
+    docker exec hecf cat /sys/class/powercap/intel-rapl:0/max_energy_range_uj 2>/dev/null \
+        || docker exec hecf cat /sys/class/powercap/intel-rapl/intel-rapl:0/max_energy_range_uj 2>/dev/null \
+        || cat /sys/class/powercap/intel-rapl:0/max_energy_range_uj 2>/dev/null \
+        || echo "65536000000"
+}
+
+save_phase_metrics() {
+    local start_line="$1"
+    local out_file="$2"
+    local src_file="$GCF_DIR/metrics.csv"
+    python3 - "$src_file" "$start_line" "$out_file" << 'PYEOF'
+import sys, os
+src, start_line, dst = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+header = "time,container_name,cpu_percent,mem_percent,tier,action,power_watt,energy_kwh,ema_pred,alpha,spike_ratio,p50,p95,overhead_cpu,overhead_mem,freeze_seconds\n"
+lines = []
+if os.path.exists(src):
+    with open(src, "r", encoding="utf-8") as f:
+        lines = [ln for ln in f.readlines() if ln.strip()]
+if lines and lines[0].startswith("time,"):
+    header = lines[0] if lines[0].endswith("\n") else lines[0] + "\n"
+    data_lines = lines[1:]
+else:
+    data_lines = lines
+slice_idx = max(0, start_line - 1)
+phase_rows = data_lines[slice_idx:]
+# Guarantee non-empty phase CSV (prevents NaN on short phases/polling boundary)
+if not phase_rows and data_lines:
+    phase_rows = [data_lines[-1]]
+with open(dst, "w", encoding="utf-8") as out:
+    out.write(header)
+    for ln in phase_rows:
+        out.write(ln if ln.endswith("\n") else ln + "\n")
+PYEOF
 }
 
 read_nr_throttled() {
@@ -149,16 +185,19 @@ Started At   : $(date "+%Y-%m-%d %H:%M:%S")
 EOF
 
         START_UJ=$(read_rapl)
+        RAPL_MAX_UJ=$(read_rapl_max_range)
         START_THROTTLE=$(read_nr_throttled)
 
-        # 2. Jalankan 4 Fase Beban
+        # 2. Jalankan 4 Fase Beban (simpan irisan baris metrics.csv per fase agar tidak ada NaN di phase4_overload)
         # Fase 1: Idle - tanpa Locust agar Micro-Freeze terpicu di full_hecf
         echo "  - Fase 1/4: Idle ($PHASE_DUR)..."
+        P1_START=$(wc -l < "$GCF_DIR/metrics.csv" 2>/dev/null || echo 1)
         sleep "$PHASE_DUR"
-        cp -f "$GCF_DIR/metrics.csv" "$RUN_DIR/phase1_idle_server_metrics.csv" 2>/dev/null || true
+        save_phase_metrics "$P1_START" "$RUN_DIR/phase1_idle_server_metrics.csv"
 
         # Fase 2: Steady 25-35% host CPU -> 30 users
         echo "  - Fase 2/4: Steady Load ($PHASE_DUR)..."
+        P2_START=$(wc -l < "$GCF_DIR/metrics.csv" 2>/dev/null || echo 1)
         docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T -e WORKLOAD_TYPE=json locust-master \
             -f /mnt/locust/locustfile.py --host http://bench-json:8000 \
             --headless -u 30 -r 5 -t "$PHASE_DUR" \
@@ -166,10 +205,11 @@ EOF
         for sfx in stats.csv stats_history.csv failures.csv exceptions.csv; do
             mv -f "$GCF_DIR/locustfiles/tmp_run_steady_${sfx}" "$RUN_DIR/phase2_steady_locust_${sfx}" 2>/dev/null || true
         done
-        cp -f "$GCF_DIR/metrics.csv" "$RUN_DIR/phase2_steady_server_metrics.csv" 2>/dev/null || true
+        save_phase_metrics "$P2_START" "$RUN_DIR/phase2_steady_server_metrics.csv"
 
         # Fase 3: Microburst 25-72% host CPU -> 100 users
         echo "  - Fase 3/4: Microburst Load ($PHASE_DUR)..."
+        P3_START=$(wc -l < "$GCF_DIR/metrics.csv" 2>/dev/null || echo 1)
         docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T -e WORKLOAD_TYPE=json locust-master \
             -f /mnt/locust/locustfile.py --host http://bench-json:8000 \
             --headless -u 100 -r 25 -t "$PHASE_DUR" \
@@ -177,10 +217,11 @@ EOF
         for sfx in stats.csv stats_history.csv failures.csv exceptions.csv; do
             mv -f "$GCF_DIR/locustfiles/tmp_run_burst_${sfx}" "$RUN_DIR/phase3_burst_locust_${sfx}" 2>/dev/null || true
         done
-        cp -f "$GCF_DIR/metrics.csv" "$RUN_DIR/phase3_burst_server_metrics.csv" 2>/dev/null || true
+        save_phase_metrics "$P3_START" "$RUN_DIR/phase3_burst_server_metrics.csv"
 
         # Fase 4: Overload 85-95% host CPU -> 220 users
         echo "  - Fase 4/4: Overload ($PHASE_DUR)..."
+        P4_START=$(wc -l < "$GCF_DIR/metrics.csv" 2>/dev/null || echo 1)
         docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T -e WORKLOAD_TYPE=json locust-master \
             -f /mnt/locust/locustfile.py --host http://bench-json:8000 \
             --headless -u 220 -r 40 -t "$PHASE_DUR" \
@@ -188,6 +229,9 @@ EOF
         for sfx in stats.csv stats_history.csv failures.csv exceptions.csv; do
             mv -f "$GCF_DIR/locustfiles/tmp_run_overload_${sfx}" "$RUN_DIR/phase4_overload_locust_${sfx}" 2>/dev/null || true
         done
+        # Tunggu sebentar agar tick HECF terakhir sempat menuliskan baris Fase 4 sebelum disalin
+        sleep 2
+        save_phase_metrics "$P4_START" "$RUN_DIR/phase4_overload_server_metrics.csv"
 
         END_UJ=$(read_rapl)
         END_THROTTLE=$(read_nr_throttled)
@@ -197,15 +241,16 @@ EOF
         cp -f "$RUN_DIR/phase4_overload_locust_stats.csv" "$RUN_DIR/${RUN_ID}_locust_stats.csv" 2>/dev/null || true
         echo "Finished At  : $(date "+%Y-%m-%d %H:%M:%S")" >> "$RUN_DIR/run_metadata.txt"
 
-        # 4. Ekstrak ringkasan metrik dengan Python 100% stdlib
-        ROW=$(python3 - "$rep" "$block" "$run_counter" "$mode" "$START_UJ" "$END_UJ" "$START_THROTTLE" "$END_THROTTLE" "$RUN_DIR/${RUN_ID}_server_metrics.csv" "$RUN_DIR/phase4_overload_locust_stats.csv" << 'PYEOF'
+        # 4. Ekstrak ringkasan metrik dengan Python 100% stdlib (RAPL wrap-around memakai max_energy_range_uj)
+        ROW=$(python3 - "$rep" "$block" "$run_counter" "$mode" "$START_UJ" "$END_UJ" "$RAPL_MAX_UJ" "$START_THROTTLE" "$END_THROTTLE" "$RUN_DIR/${RUN_ID}_server_metrics.csv" "$RUN_DIR/phase4_overload_locust_stats.csv" << 'PYEOF'
 import sys, csv, os
 
-rep, block, run_idx, mode, s_uj, e_uj, s_th, e_th, m_csv, l_csv = sys.argv[1:]
-s_uj, e_uj = int(s_uj), int(e_uj)
-delta_uj = e_uj - s_uj
-if delta_uj < 0:
-    delta_uj += 262143328850
+rep, block, run_idx, mode, s_uj, e_uj, max_uj, s_th, e_th, m_csv, l_csv = sys.argv[1:]
+s_uj, e_uj, max_uj = int(s_uj), int(e_uj), int(max_uj)
+if e_uj >= s_uj:
+    delta_uj = e_uj - s_uj
+else:
+    delta_uj = (max_uj - s_uj) + e_uj if max_uj > s_uj else e_uj
 rapl_pkg_kwh = (delta_uj / 1_000_000.0) / 3_600_000.0
 th_delta = max(0, int(e_th) - int(s_th))
 

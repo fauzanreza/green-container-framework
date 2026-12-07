@@ -4,7 +4,6 @@
 # O(1) time and memory per update.
 # Also exposes EMA derivative (d_ema/dt) for Guardrail pre-emptive triggering.
 
-import numpy as np
 from collections import defaultdict
 from .config import EMA_ALPHA
 

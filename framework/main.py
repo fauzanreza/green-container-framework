@@ -43,6 +43,11 @@ from .config        import (
     MICRO_FREEZE_ENABLED,
     MICRO_FREEZE_IDLE_TRIGGER_S,
     MICRO_FREEZE_MAX_DURATION_MS,
+    MICRO_FREEZE_TIMER_MODE,
+    PREEMPTIVE_MAX_CYCLES,
+    PREEMPTIVE_COOLDOWN_CYCLES,
+    PREEMPTIVE_DERIV_MIN,
+    PREEMPTIVE_DERIV_MAX,
     DDOS_PACKET_RATE_THRESHOLD,
     IMAGE_SIGNING_REQUIRED,
     ENCRYPTION_MODE,
@@ -140,6 +145,7 @@ def _init_security(host_profile: dict):
             max_freeze_duration_ms=MICRO_FREEZE_MAX_DURATION_MS,
             ebpf_sensor=ebpf,
             dry_run=DRY_RUN,
+            timer_mode=MICRO_FREEZE_TIMER_MODE,
         )
 
         # Layer 4: TCP Backlog check (cold-start pre-flight)
@@ -191,6 +197,61 @@ def _init_security(host_profile: dict):
     return components
 
 
+def decide_full_hecf_action(
+    name: str,
+    guardrail_active: bool,
+    tier_int: int,
+    spike_ratio: float,
+    ema_derivative: float,
+    preemptive_state: dict,
+    max_cycles: int = PREEMPTIVE_MAX_CYCLES,
+    cooldown_cycles: int = PREEMPTIVE_COOLDOWN_CYCLES,
+    deriv_min: float = PREEMPTIVE_DERIV_MIN,
+    deriv_max: float = PREEMPTIVE_DERIV_MAX,
+) -> tuple[str, int, float | None, str]:
+    """
+    Arbitrate Layer 3 decisions in full_hecf mode:
+      1. GUARDRAIL always wins on emergency overload.
+      2. PREEMPTIVE_SCALEUP activates ONLY on rising-edge spikes
+         (spike_ratio > 1.5 AND deriv_min < dEMA/dt <= deriv_max),
+         capped at `max_cycles` consecutive cycles followed by `cooldown_cycles`,
+         so Tier 1 (AGGRESSIVE) and Tier 2 (BALANCED) are never starved.
+      3. Otherwise, delegate to Tier 1 / Tier 2 / Tier 3 shaping.
+    Returns: (action, quota, mem_ratio, tier_str)
+    """
+    tier_map = {1: "AGGRESSIVE", 2: "BALANCED", 3: "SOFT"}
+    tier_str = tier_map.get(tier_int, "SOFT")
+
+    st = preemptive_state.setdefault(name, {"consecutive": 0, "cooldown": 0})
+
+    if guardrail_active:
+        st["consecutive"] = 0
+        if st["cooldown"] > 0:
+            st["cooldown"] -= 1
+        return "GUARDRAIL", CPU_QUOTA_GUARDRAIL, MEM_CAP_GUARDRAIL_RATIO, tier_str
+
+    rising_edge = (deriv_min < ema_derivative <= deriv_max)
+    if spike_ratio > 1.5 and rising_edge and st["cooldown"] == 0 and st["consecutive"] < max_cycles:
+        st["consecutive"] += 1
+        if st["consecutive"] >= max_cycles:
+            # Next cycle enters cooldown and yields control to Tier 1/2
+            st["consecutive"] = 0
+            st["cooldown"] = cooldown_cycles
+        return "PREEMPTIVE_SCALEUP", CPU_QUOTA_SOFT, None, tier_str
+
+    # Non-preemptive cycle: reset consecutive counter and tick down cooldown
+    st["consecutive"] = 0
+    if st["cooldown"] > 0:
+        st["cooldown"] -= 1
+
+    if tier_int == 1:
+        return "AGGRESSIVE", CPU_QUOTA_AGGRESSIVE, MEM_CAP_AGGRESSIVE_RATIO, tier_str
+    elif tier_int == 2:
+        return "BALANCED", CPU_QUOTA_BALANCED, None, tier_str
+    else:
+        return "SOFT", CPU_QUOTA_SOFT, None, tier_str
+
+
 def main():
     logger.info("=" * 60)
     logger.info("HECF v2.1 — Hybrid Energy-Aware Container Framework")
@@ -225,6 +286,7 @@ def main():
     tier_detector = TierDetector()
     predictor = EMAPredictor()
     overhead_tracker = OverheadTracker(cpu_count=cpu_count)
+    preemptive_state = {}
 
     current_interval = SAMPLING_INTERVAL_LOW
     logger.info("Framework started. Waiting %d seconds for first sample...", current_interval)
@@ -387,30 +449,16 @@ def main():
                     action = "SOFT"
                     quota = CPU_QUOTA_SOFT
             else:
-                # full_hecf
-                tier_map = {1: "AGGRESSIVE", 2: "BALANCED", 3: "SOFT"}
-                tier_str = tier_map.get(tier_int, "SOFT")
-                
+                # full_hecf — bounded rising-edge PREEMPTIVE_SCALEUP + Tier 1/2/3 arbitration
                 spike_ratio = tier_stats.get("spike_ratio", 0.0)
-                
-                if guardrail_active:
-                    action = "GUARDRAIL"
-                    quota = CPU_QUOTA_GUARDRAIL
-                    mem_ratio = MEM_CAP_GUARDRAIL_RATIO
-                elif spike_ratio > 1.5:
-                    action = "PREEMPTIVE_SCALEUP"
-                    quota = CPU_QUOTA_SOFT
-                    mem_ratio = None
-                elif tier_int == 1:
-                    action = "AGGRESSIVE"
-                    quota = CPU_QUOTA_AGGRESSIVE
-                    mem_ratio = MEM_CAP_AGGRESSIVE_RATIO
-                elif tier_int == 2:
-                    action = "BALANCED"
-                    quota = CPU_QUOTA_BALANCED
-                else:
-                    action = "SOFT"
-                    quota = CPU_QUOTA_SOFT
+                action, quota, mem_ratio, tier_str = decide_full_hecf_action(
+                    name=name,
+                    guardrail_active=guardrail_active,
+                    tier_int=tier_int,
+                    spike_ratio=spike_ratio,
+                    ema_derivative=ema_derivative,
+                    preemptive_state=preemptive_state,
+                )
 
             # === Security Layer 4: Micro-Freezing (if enabled, ONLY in full_hecf mode) ===
             is_currently_frozen = False
@@ -496,6 +544,8 @@ def main():
         guardrail.cleanup(seen_containers)
         tier_detector.cleanup(seen_containers)
         predictor.cleanup(seen_containers)
+        for dead_name in [k for k in preemptive_state if k not in seen_containers]:
+            del preemptive_state[dead_name]
 
         # Security cleanup
         for key in ("ddos_filter", "edos_guard", "sandbox", "zombie_healer"):

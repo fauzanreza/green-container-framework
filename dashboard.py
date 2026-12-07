@@ -2,9 +2,13 @@ import os
 import csv
 import json
 import platform
-from flask import Flask, render_template_string, jsonify, request, send_file
+from functools import wraps
+from flask import Flask, render_template_string, jsonify, request, send_file, g
+from framework.dashboard_auth import DashboardAuthManager
+from framework.modes import OperationMode
 
 app = Flask(__name__)
+auth_manager = DashboardAuthManager()
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -1173,11 +1177,175 @@ FIELDNAMES = ["time","container_name","cpu_percent","mem_percent","tier","action
               "power_watt","energy_kwh","ema_pred","alpha","spike_ratio","p50","p95",
               "overhead_cpu","overhead_mem"]
 
+
+def _extract_token() -> str:
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[7:].strip()
+    return request.cookies.get("hecf_token", "").strip()
+
+
+def require_auth(role: str = "viewer", require_mfa: bool = False):
+    """RBAC + TOTP MFA guard for Dashboard endpoints (OWASP Auth/MFA)."""
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            # Allow read-only viewer endpoints publicly when HECF_DASHBOARD_PUBLIC_READ=true
+            if role == "viewer" and not require_mfa and auth_manager.public_read:
+                g.auth_claims = {"sub": "public-readonly", "role": "viewer", "mfa": False}
+                return fn(*args, **kwargs)
+
+            token = _extract_token()
+            claims = auth_manager.verify_token(token)
+            if not claims:
+                auth_manager.record_audit(
+                    actor="anonymous", role="none", action=request.method,
+                    resource=request.path, status="401_unauthorized",
+                    remote_addr=request.remote_addr or "",
+                )
+                return jsonify({"error": "Authentication required"}), 401
+
+            user_role = claims.get("role", "viewer")
+            if role == "admin" and user_role != "admin":
+                auth_manager.record_audit(
+                    actor=claims.get("sub", "unknown"), role=user_role, action=request.method,
+                    resource=request.path, status="403_forbidden_role",
+                    remote_addr=request.remote_addr or "",
+                )
+                return jsonify({"error": "Admin role required"}), 403
+
+            if require_mfa and auth_manager.mfa_required:
+                mfa_ok = bool(claims.get("mfa", False))
+                # Also support step-up per-request TOTP via X-TOTP-Code header
+                totp_hdr = request.headers.get("X-TOTP-Code", "").strip()
+                if not mfa_ok and totp_hdr:
+                    mfa_ok = auth_manager.verify_user_mfa(claims.get("sub", ""), totp_hdr)
+                if not mfa_ok:
+                    auth_manager.record_audit(
+                        actor=claims.get("sub", "unknown"), role=user_role, action=request.method,
+                        resource=request.path, status="403_mfa_required",
+                        remote_addr=request.remote_addr or "",
+                    )
+                    return jsonify({"error": "MFA (TOTP) verification required"}), 403
+
+            g.auth_claims = claims
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+@app.route("/api/auth/login", methods=["POST"])
+def auth_login():
+    req = request.get_json(silent=True) or {}
+    username = str(req.get("username", "")).strip()
+    password = str(req.get("password", ""))
+    totp_code = str(req.get("totp_code", "")).strip()
+
+    user = auth_manager.authenticate(username, password)
+    if not user:
+        auth_manager.record_audit(
+            actor=username or "anonymous", role="none", action="login",
+            resource="/api/auth/login", status="failed_credentials",
+            remote_addr=request.remote_addr or "",
+        )
+        return jsonify({"error": "Invalid credentials"}), 401
+
+    mfa_verified = False
+    if user["role"] == "admin" and auth_manager.mfa_required:
+        if totp_code:
+            if not auth_manager.verify_user_mfa(username, totp_code):
+                auth_manager.record_audit(
+                    actor=username, role=user["role"], action="login_mfa",
+                    resource="/api/auth/login", status="failed_totp",
+                    remote_addr=request.remote_addr or "",
+                )
+                return jsonify({"error": "Invalid TOTP code"}), 401
+            mfa_verified = True
+    else:
+        mfa_verified = True
+
+    token = auth_manager.issue_token(username, user["role"], mfa_verified=mfa_verified)
+    auth_manager.record_audit(
+        actor=username, role=user["role"], action="login",
+        resource="/api/auth/login",
+        status="ok_mfa_verified" if mfa_verified else "ok_mfa_pending",
+        remote_addr=request.remote_addr or "",
+    )
+    return jsonify({
+        "status": "ok",
+        "token": token,
+        "username": username,
+        "role": user["role"],
+        "mfa_verified": mfa_verified,
+        "mfa_required": (user["role"] == "admin" and auth_manager.mfa_required and not mfa_verified),
+    })
+
+
+@app.route("/api/auth/mfa/verify", methods=["POST"])
+@require_auth(role="admin", require_mfa=False)
+def auth_mfa_verify():
+    req = request.get_json(silent=True) or {}
+    totp_code = str(req.get("totp_code", "")).strip()
+    username = g.auth_claims.get("sub", "")
+    role = g.auth_claims.get("role", "viewer")
+
+    if not auth_manager.verify_user_mfa(username, totp_code):
+        auth_manager.record_audit(
+            actor=username, role=role, action="mfa_verify",
+            resource="/api/auth/mfa/verify", status="failed_totp",
+            remote_addr=request.remote_addr or "",
+        )
+        return jsonify({"error": "Invalid TOTP code"}), 401
+
+    new_token = auth_manager.issue_token(username, role, mfa_verified=True)
+    auth_manager.record_audit(
+        actor=username, role=role, action="mfa_verify",
+        resource="/api/auth/mfa/verify", status="ok",
+        remote_addr=request.remote_addr or "",
+    )
+    return jsonify({"status": "ok", "token": new_token, "mfa_verified": True})
+
+
+@app.route("/api/auth/logout", methods=["POST"])
+def auth_logout():
+    token = _extract_token()
+    claims = auth_manager.verify_token(token)
+    if token:
+        auth_manager.revoke_token(token)
+    if claims:
+        auth_manager.record_audit(
+            actor=claims.get("sub", "unknown"), role=claims.get("role", "none"),
+            action="logout", resource="/api/auth/logout", status="ok",
+            remote_addr=request.remote_addr or "",
+        )
+    return jsonify({"status": "ok"})
+
+
+@app.route("/api/auth/me")
+def auth_me():
+    claims = auth_manager.verify_token(_extract_token())
+    if not claims:
+        return jsonify({"authenticated": False, "role": "anonymous", "mfa_verified": False})
+    return jsonify({
+        "authenticated": True,
+        "username": claims.get("sub"),
+        "role": claims.get("role"),
+        "mfa_verified": bool(claims.get("mfa", False)),
+    })
+
+
+@app.route("/api/audit-logs")
+@require_auth(role="admin", require_mfa=True)
+def get_audit_logs():
+    limit = min(500, max(1, int(request.args.get("limit", 100))))
+    return jsonify({"status": "ok", "logs": auth_manager.read_audit_logs(limit=limit)})
+
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
 
 @app.route("/api/metrics")
+@require_auth(role="viewer")
 def api_metrics():
     """Return the last ~200 rows from metrics.csv using tail-read (O(1) memory)."""
     if not os.path.isfile(CSV_PATH) or os.path.getsize(CSV_PATH) == 0:
@@ -1230,6 +1398,7 @@ def _tail_csv(filepath, max_lines=200, chunk_size=8192):
         return result
 
 @app.route("/api/status")
+@require_auth(role="viewer")
 def get_status():
     if os.path.isfile(STATUS_PATH):
         try:
@@ -1240,13 +1409,58 @@ def get_status():
     return jsonify({"active": True})
 
 @app.route("/api/toggle", methods=["POST"])
+@require_auth(role="admin", require_mfa=True)
 def toggle_status():
-    req = request.json
+    req = request.get_json(silent=True) or {}
+    before = {}
+    if os.path.isfile(STATUS_PATH):
+        try:
+            with open(STATUS_PATH) as f:
+                before = json.load(f)
+        except Exception:
+            pass
+    after = dict(before)
+    after["active"] = bool(req.get("active", True))
     with open(STATUS_PATH, "w") as f:
-        json.dump({"active": req.get("active", True)}, f)
-    return jsonify({"status": "ok"})
+        json.dump(after, f)
+    auth_manager.record_audit(
+        actor=g.auth_claims.get("sub"), role=g.auth_claims.get("role"),
+        action="toggle_framework", resource="framework_status.json",
+        status="ok", remote_addr=request.remote_addr or "",
+        before=before, after=after,
+    )
+    return jsonify({"status": "ok", "state": after})
+
+
+@app.route("/api/mode", methods=["POST"])
+@require_auth(role="admin", require_mfa=True)
+def set_mode():
+    """Admin + MFA endpoint to update runtime HECF operation mode in framework_status.json."""
+    req = request.get_json(silent=True) or {}
+    mode = str(req.get("mode", "")).strip()
+    if not OperationMode.is_valid(mode):
+        return jsonify({"error": f"Invalid mode '{mode}'", "valid_modes": OperationMode.ALL_MODES}), 400
+    before = {}
+    if os.path.isfile(STATUS_PATH):
+        try:
+            with open(STATUS_PATH) as f:
+                before = json.load(f)
+        except Exception:
+            pass
+    after = dict(before)
+    after["mode"] = mode
+    with open(STATUS_PATH, "w") as f:
+        json.dump(after, f)
+    auth_manager.record_audit(
+        actor=g.auth_claims.get("sub"), role=g.auth_claims.get("role"),
+        action="set_mode", resource="framework_status.json",
+        status="ok", remote_addr=request.remote_addr or "",
+        before=before, after=after,
+    )
+    return jsonify({"status": "ok", "mode": mode})
 
 @app.route("/api/priorities")
+@require_auth(role="viewer")
 def get_priorities():
     if os.path.isfile(PRIORITY_MAP_PATH):
         try:
@@ -1257,8 +1471,9 @@ def get_priorities():
     return jsonify({})
 
 @app.route("/api/priorities", methods=["POST"])
+@require_auth(role="admin", require_mfa=True)
 def set_priority():
-    req = request.json
+    req = request.get_json(silent=True) or {}
     container = req.get("container")
     priority = req.get("priority")
     
@@ -1269,16 +1484,22 @@ def set_priority():
                 current_map = json.load(f)
         except:
             pass
-            
+    before = dict(current_map)
     if container:
         current_map[container] = priority
         with open(PRIORITY_MAP_PATH, "w") as f:
             json.dump(current_map, f, indent=2)
-            
+    auth_manager.record_audit(
+        actor=g.auth_claims.get("sub"), role=g.auth_claims.get("role"),
+        action="set_priority", resource="priority_map.json",
+        status="ok", remote_addr=request.remote_addr or "",
+        before=before, after=current_map,
+    )
     return jsonify({"status": "ok", "map": current_map})
 
 
 @app.route("/api/targets")
+@require_auth(role="viewer")
 def get_targets():
     """Returns managed whitelist + full discovered container list for the UI.
     
@@ -1388,9 +1609,10 @@ def _discover_containers_live():
 
 
 @app.route("/api/targets", methods=["POST"])
+@require_auth(role="admin", require_mfa=True)
 def update_targets():
-    """Add or remove a container from the managed whitelist."""
-    req = request.json
+    """Add or remove a container from the managed whitelist (Admin + MFA + Audit)."""
+    req = request.get_json(silent=True) or {}
     action = req.get("action")    # "add" | "remove"
     container = req.get("container")
 
@@ -1404,6 +1626,7 @@ def update_targets():
         except:
             pass
 
+    before = list(current)
     if action == "add" and container and container not in current:
         current.append(container)
     elif action == "remove" and container in current:
@@ -1412,6 +1635,12 @@ def update_targets():
     with open(TARGETS_PATH, "w") as f:
         json.dump(current, f, indent=2)
 
+    auth_manager.record_audit(
+        actor=g.auth_claims.get("sub"), role=g.auth_claims.get("role"),
+        action=f"targets_{action}", resource="targets.json",
+        status="ok", remote_addr=request.remote_addr or "",
+        before=before, after=current,
+    )
     return jsonify({"status": "ok", "managed": current, "mode": "whitelist" if current else "all"})
 
 
@@ -1532,6 +1761,7 @@ def get_sys_stats():
     }
 
 @app.route("/api/htop")
+@require_auth(role="viewer")
 def api_htop():
     return jsonify({
         "cpus": get_cpu_percents(),
@@ -1542,6 +1772,7 @@ def api_htop():
 LOCUST_CSV_PATH = os.path.join(BASE_DIR, "locustfiles", "results_stats.csv")
 
 @app.route("/api/latency")
+@require_auth(role="viewer")
 def api_latency():
     try:
         if os.path.isfile(LOCUST_CSV_PATH):
@@ -1557,13 +1788,14 @@ def api_latency():
     return jsonify({"p95": "N/A"})
 
 @app.route("/api/download-csv")
-
+@require_auth(role="viewer")
 def download_csv():
     if os.path.isfile(CSV_PATH):
         return send_file(CSV_PATH, mimetype='text/csv', as_attachment=True, download_name='hecf_metrics.csv')
     return "metrics.csv not ready yet", 404
 
 @app.route("/api/system-info")
+@require_auth(role="viewer")
 def system_info():
     cpu_count, mem_mb = 1, 0
     try:
@@ -1580,4 +1812,5 @@ def system_info():
     return jsonify({"vcpus": cpu_count, "ram_mb": mem_mb, "hostname": platform.node()})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8092, debug=False)
+    # Bind to 127.0.0.1 by default (use TLS reverse proxy / VPN for external access)
+    app.run(host=os.getenv("DASHBOARD_HOST", "127.0.0.1"), port=int(os.getenv("DASHBOARD_PORT", "8092")), debug=False)

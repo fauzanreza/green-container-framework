@@ -1,0 +1,3 @@
+Type,Name,Request Count,Failure Count,Median Response Time,Average Response Time,Min Response Time,Max Response Time,Average Content Size,Requests/s,Failures/s,50%,66%,75%,80%,90%,95%,98%,99%,99.9%,99.99%,100%
+GET,JSON-Processing,12714,0,4,4.255534491498965,3.1628115102648735,34.968603402376175,71.0,53.264806034722156,0.0,4,4,5,5,5,6,7,8,14,30,35
+,Aggregated,12714,0,4,4.255534491498965,3.1628115102648735,34.968603402376175,71.0,53.264806034722156,0.0,4,4,5,5,5,6,7,8,14,30,35
