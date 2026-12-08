@@ -16,7 +16,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from framework.dashboard_auth import DashboardAuthManager, generate_totp, verify_totp
 from framework.energy import compute_rapl_delta_uj, compute_energy_per_request_mj
 from framework.hardware_sensor import PowerSensor
-from framework.main import decide_full_hecf_action
+from framework.main import decide_full_hecf_action, compute_psi_aimd_quota
+from framework.shaper import consolidate_cores
+from framework.tier_detector import TierDetector, P2QuantileEstimator
 from framework.security.micro_freezer import MicroFreezer
 from scripts.analyze_24runs import (
     compute_rapl_delta_uj as analyze_rapl_delta,
@@ -136,6 +138,49 @@ def test_dashboard_auth_rbac_mfa_and_audit(tmp_path, monkeypatch):
     actions = [entry["action"] for entry in logs]
     assert "targets_add" in actions
     assert "set_mode" in actions
+
+    # 7. Verify OWASP security headers & frontend Login/MFA/Audit modal HTML
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert r_index.headers.get("X-Content-Type-Options") == "nosniff"
+    assert r_index.headers.get("X-Frame-Options") == "DENY"
+    assert r_index.headers.get("Referrer-Policy") == "no-referrer"
+    html = r_index.get_data(as_text=True)
+    assert "auth-modal-overlay" in html and "doVerifyMfa" in html and "audit-modal-overlay" in html
+    assert r_audit.headers.get("Cache-Control") == "no-store"
+
+
+def test_dashboard_bruteforce_lockout_and_totp_replay_protection(tmp_path, monkeypatch):
+    import dashboard
+
+    audit_file = tmp_path / "audit_lockout.log"
+    mgr = DashboardAuthManager(audit_log_path=str(audit_file), max_failures=3, lockout_seconds=120)
+    monkeypatch.setattr(dashboard, "auth_manager", mgr)
+    client = dashboard.app.test_client()
+
+    # 1. Brute-force lockout after 3 failed password attempts -> 429 + Retry-After
+    for attempt in range(2):
+        r = client.post("/api/auth/login", json={"username": "admin", "password": "wrong-password"})
+        assert r.status_code == 401
+    r_lock = client.post("/api/auth/login", json={"username": "admin", "password": "wrong-password"})
+    assert r_lock.status_code == 429
+    assert int(r_lock.headers.get("Retry-After", "0")) > 0
+
+    # Even with correct password, account stays locked during window
+    r_still_locked = client.post("/api/auth/login", json={"username": "admin", "password": "hecf-admin-change-me"})
+    assert r_still_locked.status_code == 429
+
+    # 2. TOTP single-use replay protection within same 30s time step
+    mgr.reset_failures("admin", "127.0.0.1")
+    code = generate_totp("JBSWY3DPEHPK3PXP")
+    r_ok = client.post("/api/auth/login", json={"username": "admin", "password": "hecf-admin-change-me", "totp_code": code})
+    assert r_ok.status_code == 200
+    assert r_ok.get_json()["mfa_verified"] is True
+    assert "HttpOnly" in r_ok.headers.get("Set-Cookie", "")
+
+    # Replaying the exact same TOTP code in the same 30s window must be rejected (401)
+    r_replay = client.post("/api/auth/login", json={"username": "admin", "password": "hecf-admin-change-me", "totp_code": code})
+    assert r_replay.status_code == 401
 
 
 # =====================================================================
@@ -308,3 +353,89 @@ def test_accept_queue_stress_smoke(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# =====================================================================
+# 7. Intel i3 Gen-4 Efficiency Optimizations (P², PSI-AIMD, cpuset, Pulsed)
+# =====================================================================
+
+def test_p2_quantile_estimator_and_deque_tier_detector():
+    # Verify O(1) P² streaming quantile accuracy on 200 samples
+    p50 = P2QuantileEstimator(0.50)
+    p95 = P2QuantileEstimator(0.95)
+    for i in range(1, 201):
+        p50.update(float(i))
+        p95.update(float(i))
+    assert 90.0 <= p50.estimate() <= 110.0, f"P2 P50 out of range: {p50.estimate()}"
+    assert 180.0 <= p95.estimate() <= 200.0, f"P2 P95 out of range: {p95.estimate()}"
+
+    td = TierDetector(use_p2=True)
+    for _ in range(30):
+        td.add_sample("c1", 40.0)
+    assert td.get_tier("c1") == 3  # constant load -> Soft
+
+
+def test_psi_aimd_quota_controller_tightens_and_protects_sla():
+    aimd_state = {}
+    # 1. Low PSI (< 5.0) at 40% EMA -> tightens quota well below static 0.80 core
+    q_low_psi = compute_psi_aimd_quota("c1", "BALANCED", 90000, ema_pred=40.0, psi_some_avg10=1.0, aimd_state=aimd_state)
+    assert 30000 <= q_low_psi <= 55000, f"Expected tightened quota ~48800, got {q_low_psi}"
+
+    # 2. High PSI (> 15.0) -> expands quota rapidly to protect SLA P95 < 500ms
+    q_high_psi = compute_psi_aimd_quota("c1", "BALANCED", 90000, ema_pred=50.0, psi_some_avg10=22.0, aimd_state=aimd_state)
+    assert q_high_psi > q_low_psi
+
+    # 3. GUARDRAIL with low PSI -> tighter 0.65 core; with high PSI -> relaxes to 0.80 core
+    q_gr_calm = compute_psi_aimd_quota("c1", "GUARDRAIL", 80000, ema_pred=85.0, psi_some_avg10=3.0, aimd_state=aimd_state)
+    q_gr_hot = compute_psi_aimd_quota("c1", "GUARDRAIL", 80000, ema_pred=85.0, psi_some_avg10=25.0, aimd_state=aimd_state)
+    assert q_gr_calm == 65000
+    assert q_gr_hot == 80000
+
+    # 4. PREEMPTIVE_SCALEUP always returns unlimited (-1)
+    q_pre = compute_psi_aimd_quota("c1", "PREEMPTIVE_SCALEUP", -1, ema_pred=60.0, psi_some_avg10=10.0, aimd_state=aimd_state)
+    assert q_pre == -1
+
+
+def test_cpuset_core_consolidation_pin_and_release(tmp_path, monkeypatch):
+    import framework.shaper as shaper
+    cpuset_file = tmp_path / "cpuset.cpus"
+    cpuset_file.write_text("0-3", encoding="utf-8")
+    monkeypatch.setattr(shaper, "get_cgroup_path", lambda cid: str(tmp_path))
+
+    # Consolidate to core 0 for low-load non-priority container
+    assert consolidate_cores("bench-json", "cid1", priority=False, consolidate=True, cpu_count=4, pin_cpus="0", dry_run=False) is True
+    assert cpuset_file.read_text(encoding="utf-8").strip() == "0"
+
+    # Release back to all 4 threads when load rises
+    assert consolidate_cores("bench-json", "cid1", priority=False, consolidate=False, cpu_count=4, pin_cpus="0", dry_run=False) is True
+    assert cpuset_file.read_text(encoding="utf-8").strip() == "0-3"
+
+
+def test_micro_freezer_pulsed_duty_cycle_sla_safe(tmp_path, monkeypatch):
+    freeze_file = tmp_path / "cgroup.freeze"
+    freeze_file.write_text("0", encoding="utf-8")
+
+    # Fast pulse (40ms frozen / 20ms awake) to verify multiple cycles in < 250ms
+    mf = MicroFreezer(
+        idle_trigger_seconds=0.01,
+        max_freeze_duration_ms=400.0,
+        dry_run=False,
+        timer_mode="pulsed",
+        pulse_freeze_ms=40.0,
+        pulse_thaw_ms=20.0,
+    )
+    monkeypatch.setattr(mf, "_get_freeze_path", lambda cid: str(freeze_file))
+    monkeypatch.setattr(mf, "_check_populated", lambda cid: True)
+
+    mf._state["cid_p"] = {"frozen": False, "frozen_at": 0.0, "last_activity": time.time() - 2.0, "pulsing": False}
+    res = mf.evaluate("web", "cid_p", priority=False, cpu_percent=0.0)
+    assert res["action"] == "freeze"
+    assert mf.is_frozen("cid_p") is True
+
+    time.sleep(0.18)  # ~3 pulse cycles
+    mf.record_activity("cid_p")  # Must stop pulsing & thaw in <1ms
+    time.sleep(0.03)
+    assert mf.is_frozen("cid_p") is False
+    assert freeze_file.read_text(encoding="utf-8").strip() == "0"
+    assert mf.get_cumulative_freeze_seconds("cid_p") >= 0.06
+

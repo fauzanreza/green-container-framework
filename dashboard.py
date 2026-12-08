@@ -3,12 +3,25 @@ import csv
 import json
 import platform
 from functools import wraps
-from flask import Flask, render_template_string, jsonify, request, send_file, g
+from flask import Flask, render_template_string, jsonify, request, send_file, g, make_response
 from framework.dashboard_auth import DashboardAuthManager
 from framework.modes import OperationMode
 
 app = Flask(__name__)
 auth_manager = DashboardAuthManager()
+
+
+@app.after_request
+def _apply_owasp_security_headers(response):
+    """OWASP Secure Headers for Dashboard UI and API responses."""
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+    if request.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -499,12 +512,16 @@ HTML_TEMPLATE = """
         </div>
     </div>
     <div class="d-flex align-items-center gap-3">
+        <span class="chip" id="auth-role-badge" style="background:#f1f5f9;color:#475569;font-weight:600;">🔒 Read-Only</span>
+        <button id="btn-auth-login" onclick="openAuthModal()" style="background:var(--primary);color:#fff;border:none;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;">Admin Login</button>
+        <button id="btn-audit-logs" onclick="openAuditModal()" style="display:none;background:var(--purple-light);color:var(--purple);border:1px solid #ddd6fe;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;">📜 Audit Log</button>
+        <button id="btn-auth-logout" onclick="doLogout()" style="display:none;background:var(--danger-light);color:var(--danger);border:1px solid #fecaca;border-radius:8px;padding:5px 12px;font-size:12px;font-weight:600;cursor:pointer;">Logout</button>
         <a href="/api/download-csv" class="btn-export" target="_blank">⬇ Export CSV</a>
         <div class="status-badge">
             <div class="status-dot" id="status-dot"></div>
             <span id="status-text">FRAMEWORK ACTIVE</span>
         </div>
-        <label class="switch mb-0">
+        <label class="switch mb-0" title="Requires Admin + MFA">
             <input type="checkbox" id="frameworkToggle" checked onchange="toggleFramework()">
             <span class="slider"></span>
         </label>
@@ -704,6 +721,58 @@ HTML_TEMPLATE = """
     </div>
 
 
+    <!-- Admin Login + TOTP MFA Modal (OWASP Authentication & MFA) -->
+    <div id="auth-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.55);z-index:1100;align-items:center;justify-content:center;">
+        <div style="background:#fff;border-radius:16px;width:420px;max-width:95vw;box-shadow:0 20px 60px rgba(0,0,0,0.25);overflow:hidden;">
+            <div style="padding:20px 24px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
+                <div>
+                    <div style="font-size:15px;font-weight:700;color:var(--text);">🔐 Admin Authentication &amp; MFA</div>
+                    <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">Required for mutating whitelist, priority, or mode</div>
+                </div>
+                <button onclick="closeAuthModal()" style="background:none;border:none;font-size:20px;cursor:pointer;color:var(--text-muted);">&times;</button>
+            </div>
+            <div style="padding:20px 24px;">
+                <div id="auth-error" style="display:none;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;border-radius:8px;padding:8px 12px;font-size:12px;margin-bottom:12px;"></div>
+                <div id="auth-step-creds">
+                    <div style="margin-bottom:12px;">
+                        <label style="font-size:12px;font-weight:600;color:var(--text-muted);display:block;margin-bottom:4px;">Username</label>
+                        <input type="text" id="auth-username" value="admin" autocomplete="username" style="width:100%;padding:9px 12px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;">
+                    </div>
+                    <div style="margin-bottom:12px;">
+                        <label style="font-size:12px;font-weight:600;color:var(--text-muted);display:block;margin-bottom:4px;">Password</label>
+                        <input type="password" id="auth-password" autocomplete="current-password" placeholder="Enter password" style="width:100%;padding:9px 12px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;">
+                    </div>
+                    <div style="margin-bottom:16px;">
+                        <label style="font-size:12px;font-weight:600;color:var(--text-muted);display:block;margin-bottom:4px;">TOTP 6-Digit Code (Authenticator App)</label>
+                        <input type="text" id="auth-totp" inputmode="numeric" maxlength="6" placeholder="123456 (optional here, prompted next if blank)" style="width:100%;padding:9px 12px;border:1.5px solid var(--border);border-radius:8px;font-size:13px;letter-spacing:2px;" onkeydown="if(event.key==='Enter') doLogin()">
+                    </div>
+                    <button onclick="doLogin()" style="width:100%;background:var(--primary);color:#fff;border:none;border-radius:8px;padding:10px;font-size:13px;font-weight:600;cursor:pointer;">Sign In</button>
+                </div>
+                <div id="auth-step-mfa" style="display:none;">
+                    <p style="font-size:12px;color:var(--text-muted);margin-bottom:12px;">Password verified. Enter the 6-digit RFC 6238 TOTP code from your authenticator app to complete Admin MFA:</p>
+                    <input type="text" id="auth-mfa-code" inputmode="numeric" maxlength="6" placeholder="000000" style="width:100%;padding:10px 12px;border:1.5px solid var(--border);border-radius:8px;font-size:16px;letter-spacing:4px;text-align:center;margin-bottom:14px;" onkeydown="if(event.key==='Enter') doVerifyMfa()">
+                    <button onclick="doVerifyMfa()" style="width:100%;background:var(--accent);color:#fff;border:none;border-radius:8px;padding:10px;font-size:13px;font-weight:600;cursor:pointer;">Verify TOTP MFA</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Audit Log Modal (Admin + MFA Only) -->
+    <div id="audit-modal-overlay" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,0.55);z-index:1100;align-items:center;justify-content:center;">
+        <div style="background:#fff;border-radius:16px;width:760px;max-width:95vw;box-shadow:0 20px 60px rgba(0,0,0,0.25);overflow:hidden;">
+            <div style="padding:18px 24px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
+                <div style="font-size:15px;font-weight:700;color:var(--text);">📜 Security &amp; Configuration Audit Log</div>
+                <button onclick="closeAuditModal()" style="background:none;border:none;font-size:20px;cursor:pointer;color:var(--text-muted);">&times;</button>
+            </div>
+            <div style="max-height:420px;overflow-y:auto;padding:12px 20px;">
+                <table class="table table-sm mb-0">
+                    <thead><tr><th>Timestamp (UTC)</th><th>Actor</th><th>Role</th><th>Action</th><th>Resource</th><th>Status</th></tr></thead>
+                    <tbody id="audit-log-body"><tr><td colspan="6" class="text-center text-muted py-3">Loading…</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
     <!-- Container Table -->
     <div class="panel">
         <div class="panel-header">
@@ -761,9 +830,153 @@ function updateStatusUI(active) {
     }
 }
 
-function toggleFramework() {
-    const active = document.getElementById('frameworkToggle').checked;
-    fetch('/api/toggle', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({active}) });
+// === OWASP Auth + RBAC + TOTP MFA Client State ===
+function getAuthToken() { return sessionStorage.getItem('hecf_auth_token') || ''; }
+function setAuthToken(tok) { if (tok) sessionStorage.setItem('hecf_auth_token', tok); else sessionStorage.removeItem('hecf_auth_token'); }
+
+async function authFetch(url, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    const tok = getAuthToken();
+    if (tok) headers['Authorization'] = 'Bearer ' + tok;
+    const res = await fetch(url, Object.assign({}, options, { headers, credentials: 'same-origin' }));
+    if (res.status === 401 || res.status === 403) {
+        const errData = await res.clone().json().catch(() => ({}));
+        openAuthModal(errData.error || 'Admin + MFA authentication required.');
+    }
+    return res;
+}
+
+async function refreshAuthUI() {
+    try {
+        const res = await fetch('/api/auth/me', {
+            headers: getAuthToken() ? { 'Authorization': 'Bearer ' + getAuthToken() } : {},
+            credentials: 'same-origin'
+        });
+        const d = await res.json();
+        const badge = document.getElementById('auth-role-badge');
+        const btnLogin = document.getElementById('btn-auth-login');
+        const btnLogout = document.getElementById('btn-auth-logout');
+        const btnAudit = document.getElementById('btn-audit-logs');
+        if (d.authenticated && d.role === 'admin' && d.mfa_verified) {
+            badge.textContent = '🛡️ ' + d.username + ' (Admin + MFA)';
+            badge.style.background = '#dcfce7'; badge.style.color = '#15803d';
+            btnLogin.style.display = 'none';
+            btnLogout.style.display = 'inline-block';
+            btnAudit.style.display = 'inline-block';
+        } else if (d.authenticated) {
+            badge.textContent = '🔑 ' + d.username + ' (' + d.role + (d.role === 'admin' ? ' — MFA Pending' : ' — Read-Only') + ')';
+            badge.style.background = '#fef3c7'; badge.style.color = '#92400e';
+            btnLogin.style.display = 'inline-block';
+            btnLogout.style.display = 'inline-block';
+            btnAudit.style.display = 'none';
+        } else {
+            badge.textContent = '🔒 Read-Only';
+            badge.style.background = '#f1f5f9'; badge.style.color = '#475569';
+            btnLogin.style.display = 'inline-block';
+            btnLogout.style.display = 'none';
+            btnAudit.style.display = 'none';
+        }
+    } catch (e) {}
+}
+
+window.openAuthModal = function(msg) {
+    document.getElementById('auth-modal-overlay').style.display = 'flex';
+    document.getElementById('auth-step-creds').style.display = 'block';
+    document.getElementById('auth-step-mfa').style.display = 'none';
+    const errEl = document.getElementById('auth-error');
+    if (msg) { errEl.textContent = msg; errEl.style.display = 'block'; } else { errEl.style.display = 'none'; }
+};
+window.closeAuthModal = function() { document.getElementById('auth-modal-overlay').style.display = 'none'; };
+
+window.doLogin = async function() {
+    const username = document.getElementById('auth-username').value.trim();
+    const password = document.getElementById('auth-password').value;
+    const totp_code = document.getElementById('auth-totp').value.trim();
+    const errEl = document.getElementById('auth-error');
+    errEl.style.display = 'none';
+    const res = await fetch('/api/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ username, password, totp_code })
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        errEl.textContent = d.error || ('Login failed (HTTP ' + res.status + ')');
+        errEl.style.display = 'block';
+        return;
+    }
+    setAuthToken(d.token);
+    if (d.mfa_required) {
+        document.getElementById('auth-step-creds').style.display = 'none';
+        document.getElementById('auth-step-mfa').style.display = 'block';
+        document.getElementById('auth-mfa-code').value = '';
+        document.getElementById('auth-mfa-code').focus();
+    } else {
+        closeAuthModal();
+    }
+    refreshAuthUI();
+};
+
+window.doVerifyMfa = async function() {
+    const totp_code = document.getElementById('auth-mfa-code').value.trim();
+    const errEl = document.getElementById('auth-error');
+    errEl.style.display = 'none';
+    const res = await fetch('/api/auth/mfa/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + getAuthToken() },
+        credentials: 'same-origin',
+        body: JSON.stringify({ totp_code })
+    });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) {
+        errEl.textContent = d.error || ('MFA verification failed (HTTP ' + res.status + ')');
+        errEl.style.display = 'block';
+        return;
+    }
+    setAuthToken(d.token);
+    closeAuthModal();
+    refreshAuthUI();
+};
+
+window.doLogout = async function() {
+    await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: getAuthToken() ? { 'Authorization': 'Bearer ' + getAuthToken() } : {},
+        credentials: 'same-origin'
+    });
+    setAuthToken('');
+    refreshAuthUI();
+};
+
+window.openAuditModal = async function() {
+    document.getElementById('audit-modal-overlay').style.display = 'flex';
+    const tbody = document.getElementById('audit-log-body');
+    tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted py-3">Loading…</td></tr>';
+    const res = await authFetch('/api/audit-logs?limit=50');
+    if (!res.ok) { closeAuditModal(); return; }
+    const d = await res.json();
+    const logs = (d.logs || []).slice().reverse();
+    tbody.innerHTML = logs.length ? logs.map(l => `<tr>
+        <td style="font-size:11px;">${l.timestamp}</td>
+        <td><strong>${l.actor}</strong></td>
+        <td>${l.role}</td>
+        <td><code>${l.action}</code></td>
+        <td style="font-size:11px;">${l.resource}</td>
+        <td><span class="badge-action ${l.status.startsWith('ok') ? 'act-soft' : 'act-guardrail'}">${l.status}</span></td>
+    </tr>`).join('') : '<tr><td colspan="6" class="text-center text-muted py-3">No audit records yet.</td></tr>';
+};
+window.closeAuditModal = function() { document.getElementById('audit-modal-overlay').style.display = 'none'; };
+
+refreshAuthUI();
+
+async function toggleFramework() {
+    const cb = document.getElementById('frameworkToggle');
+    const active = cb.checked;
+    const res = await authFetch('/api/toggle', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({active}) });
+    if (!res.ok) {
+        cb.checked = !active; // revert UI on 401/403
+        return;
+    }
     updateStatusUI(active);
 }
 
@@ -995,12 +1208,12 @@ async function fetchMetrics() {
 
 window.updatePriority = async function(container, priority) {
     try {
-        await fetch('/api/priorities', {
+        const res = await authFetch('/api/priorities', {
             method: 'POST',
             headers: {'Content-Type':'application/json'},
             body: JSON.stringify({container, priority})
         });
-        fetchMetrics();
+        if (res.ok) fetchMetrics();
     } catch(e) { console.error('updatePriority error:', e); }
 };
 
@@ -1122,10 +1335,11 @@ window.filterModalList = function() { renderModalList(document.getElementById('m
 
 window.modalToggle = async function(container, action) {
     try {
-        const r = await fetch('/api/targets', {
+        const r = await authFetch('/api/targets', {
             method:'POST', headers:{'Content-Type':'application/json'},
             body: JSON.stringify({container, action})
         });
+        if (!r.ok) return;
         const d = await r.json();
         _modalManaged = d.managed || [];
         renderModalList(document.getElementById('modal-search').value);
@@ -1151,10 +1365,11 @@ window.clearAllTargets = async function() {
         const r = await fetch('/api/targets');
         const d = await r.json();
         for (const name of (d.managed || [])) {
-            await fetch('/api/targets', {
+            const res = await authFetch('/api/targets', {
                 method:'POST', headers:{'Content-Type':'application/json'},
                 body: JSON.stringify({container: name, action: 'remove'})
             });
+            if (!res.ok) break;
         }
         fetchTargets();
     } catch(e) {}
@@ -1234,51 +1449,89 @@ def require_auth(role: str = "viewer", require_mfa: bool = False):
     return decorator
 
 
+def _set_auth_cookie(resp, token: str):
+    resp.set_cookie(
+        "hecf_token",
+        token,
+        httponly=True,
+        samesite="Strict",
+        secure=os.getenv("HECF_COOKIE_SECURE", "false").lower() == "true",
+        max_age=auth_manager.token_ttl_s,
+    )
+    return resp
+
+
 @app.route("/api/auth/login", methods=["POST"])
 def auth_login():
     req = request.get_json(silent=True) or {}
     username = str(req.get("username", "")).strip()
     password = str(req.get("password", ""))
     totp_code = str(req.get("totp_code", "")).strip()
+    remote_addr = request.remote_addr or ""
+
+    # OWASP Brute-Force Lockout Check
+    locked, retry_after = auth_manager.is_locked_out(username, remote_addr)
+    if locked:
+        auth_manager.record_audit(
+            actor=username or "anonymous", role="none", action="login",
+            resource="/api/auth/login", status="429_locked_out", remote_addr=remote_addr,
+        )
+        resp = make_response(jsonify({"error": f"Too many failed attempts. Retry after {retry_after}s."}), 429)
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
 
     user = auth_manager.authenticate(username, password)
     if not user:
+        now_locked, wait_s = auth_manager.record_failure(username, remote_addr)
         auth_manager.record_audit(
             actor=username or "anonymous", role="none", action="login",
-            resource="/api/auth/login", status="failed_credentials",
-            remote_addr=request.remote_addr or "",
+            resource="/api/auth/login",
+            status="429_locked_out" if now_locked else "failed_credentials",
+            remote_addr=remote_addr,
         )
+        if now_locked:
+            resp = make_response(jsonify({"error": f"Account temporarily locked. Retry after {wait_s}s."}), 429)
+            resp.headers["Retry-After"] = str(wait_s)
+            return resp
         return jsonify({"error": "Invalid credentials"}), 401
 
     mfa_verified = False
     if user["role"] == "admin" and auth_manager.mfa_required:
         if totp_code:
             if not auth_manager.verify_user_mfa(username, totp_code):
+                now_locked, wait_s = auth_manager.record_failure(username, remote_addr)
                 auth_manager.record_audit(
                     actor=username, role=user["role"], action="login_mfa",
-                    resource="/api/auth/login", status="failed_totp",
-                    remote_addr=request.remote_addr or "",
+                    resource="/api/auth/login",
+                    status="429_locked_out" if now_locked else "failed_totp",
+                    remote_addr=remote_addr,
                 )
-                return jsonify({"error": "Invalid TOTP code"}), 401
+                if now_locked:
+                    resp = make_response(jsonify({"error": f"Too many failed MFA attempts. Retry after {wait_s}s."}), 429)
+                    resp.headers["Retry-After"] = str(wait_s)
+                    return resp
+                return jsonify({"error": "Invalid or replayed TOTP code"}), 401
             mfa_verified = True
     else:
         mfa_verified = True
 
+    auth_manager.reset_failures(username, remote_addr)
     token = auth_manager.issue_token(username, user["role"], mfa_verified=mfa_verified)
     auth_manager.record_audit(
         actor=username, role=user["role"], action="login",
         resource="/api/auth/login",
         status="ok_mfa_verified" if mfa_verified else "ok_mfa_pending",
-        remote_addr=request.remote_addr or "",
+        remote_addr=remote_addr,
     )
-    return jsonify({
+    resp = make_response(jsonify({
         "status": "ok",
         "token": token,
         "username": username,
         "role": user["role"],
         "mfa_verified": mfa_verified,
         "mfa_required": (user["role"] == "admin" and auth_manager.mfa_required and not mfa_verified),
-    })
+    }))
+    return _set_auth_cookie(resp, token)
 
 
 @app.route("/api/auth/mfa/verify", methods=["POST"])
@@ -1288,22 +1541,37 @@ def auth_mfa_verify():
     totp_code = str(req.get("totp_code", "")).strip()
     username = g.auth_claims.get("sub", "")
     role = g.auth_claims.get("role", "viewer")
+    remote_addr = request.remote_addr or ""
+
+    locked, retry_after = auth_manager.is_locked_out(username, remote_addr)
+    if locked:
+        resp = make_response(jsonify({"error": f"Too many failed MFA attempts. Retry after {retry_after}s."}), 429)
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
 
     if not auth_manager.verify_user_mfa(username, totp_code):
+        now_locked, wait_s = auth_manager.record_failure(username, remote_addr)
         auth_manager.record_audit(
             actor=username, role=role, action="mfa_verify",
-            resource="/api/auth/mfa/verify", status="failed_totp",
-            remote_addr=request.remote_addr or "",
+            resource="/api/auth/mfa/verify",
+            status="429_locked_out" if now_locked else "failed_totp",
+            remote_addr=remote_addr,
         )
-        return jsonify({"error": "Invalid TOTP code"}), 401
+        if now_locked:
+            resp = make_response(jsonify({"error": f"Too many failed MFA attempts. Retry after {wait_s}s."}), 429)
+            resp.headers["Retry-After"] = str(wait_s)
+            return resp
+        return jsonify({"error": "Invalid or replayed TOTP code"}), 401
 
+    auth_manager.reset_failures(username, remote_addr)
     new_token = auth_manager.issue_token(username, role, mfa_verified=True)
     auth_manager.record_audit(
         actor=username, role=role, action="mfa_verify",
         resource="/api/auth/mfa/verify", status="ok",
-        remote_addr=request.remote_addr or "",
+        remote_addr=remote_addr,
     )
-    return jsonify({"status": "ok", "token": new_token, "mfa_verified": True})
+    resp = make_response(jsonify({"status": "ok", "token": new_token, "mfa_verified": True}))
+    return _set_auth_cookie(resp, new_token)
 
 
 @app.route("/api/auth/logout", methods=["POST"])
@@ -1318,7 +1586,9 @@ def auth_logout():
             action="logout", resource="/api/auth/logout", status="ok",
             remote_addr=request.remote_addr or "",
         )
-    return jsonify({"status": "ok"})
+    resp = make_response(jsonify({"status": "ok"}))
+    resp.delete_cookie("hecf_token")
+    return resp
 
 
 @app.route("/api/auth/me")

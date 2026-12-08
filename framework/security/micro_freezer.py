@@ -1,19 +1,13 @@
 # framework/security/micro_freezer.py
-# Layer 4 Extension: Micro-Freezing via cgroup.freeze
+# Layer 4 Extension: Micro-Freezing via cgroup.freeze (cgroups v2)
 # Architecture §10.5, PRD §12.5
 #
-# When a non-priority container has a silent window (no inbound requests)
-# longer than ~2 seconds, writes `1` to cgroup.freeze to drop CPU to 0%
-# while keeping it resident in RAM. Writing `0` on the next request thaws
-# it in under 1ms — no cold-start delay.
-#
-# SAFETY CHECK (hard requirement, §10.5):
-# Before freezing, queries ebpf_sensor to confirm no uncommitted database
-# transaction is in flight. If one exists, freeze is deferred.
-#
-# HARD TIMING CONSTRAINT (§10.6):
-# Freeze duration capped at 500–1000ms max per cycle.
-# Requires cgroups v2 (v1 freezer is unsafe — see architecture §10.6).
+# Supports three thaw/cycling modes (`timer_mode`):
+#   - "pulsed" (default): SLA-safe duty-cycle freezing during idle windows
+#     (e.g. 400ms frozen / 100ms awake = 80% idle freeze duty cycle, while
+#     guaranteeing worst-case wakeup latency <= 400ms < 500ms SLA).
+#   - "async_timer": single-shot non-blocking threading.Timer thaw at max_freeze_duration_ms.
+#   - "tick_based": thaw evaluated only on the main polling tick.
 
 import os
 import time
@@ -27,157 +21,140 @@ class MicroFreezer:
     """
     Micro-Freezing engine: drops idle non-priority containers to literal 0% CPU
     via cgroup.freeze (cgroups v2 only).
-    
-    Supports two thaw timing modes (`timer_mode`):
-      - "async_timer" (default): schedules a non-blocking sub-second `threading.Timer`
-        at `max_freeze_duration_ms` (e.g. 1000 ms) so each freeze episode is strictly
-        bounded and does not accumulate ~30s waiting for the next polling tick.
-      - "tick_based": evaluates max freeze duration only on the main control-loop tick.
-    
     Thaw is sub-millisecond since memory state is never evicted.
     """
 
     def __init__(self, idle_trigger_seconds: float = 2.0,
                  max_freeze_duration_ms: float = 1000.0,
                  ebpf_sensor=None, dry_run: bool = False,
-                 timer_mode: str = "async_timer"):
-        """
-        Args:
-            idle_trigger_seconds: Silence window before freeze-eligible (§10.8).
-            max_freeze_duration_ms: Hard cap per freeze cycle (§10.6).
-            ebpf_sensor: Reference to EBPFSensor for transaction safety check.
-            dry_run: If True, log actions but don't write to cgroup.freeze.
-            timer_mode: "async_timer" (sub-second non-blocking Timer) or "tick_based".
-        """
+                 timer_mode: str = "async_timer",
+                 pulse_freeze_ms: float = 400.0,
+                 pulse_thaw_ms: float = 100.0):
         self._idle_trigger = idle_trigger_seconds
         self._max_freeze_ms = max_freeze_duration_ms
         self._ebpf_sensor = ebpf_sensor
         self._dry_run = dry_run
-        self._timer_mode = timer_mode if timer_mode in ("async_timer", "tick_based") else "async_timer"
+        self._timer_mode = timer_mode if timer_mode in ("pulsed", "async_timer", "tick_based") else "async_timer"
+        self._pulse_freeze_ms = max(20.0, float(pulse_freeze_ms))
+        self._pulse_thaw_ms = max(20.0, float(pulse_thaw_ms))
         self._watchdog = None
         self._lock = threading.Lock()
-        self._timers = {}  # container_id -> threading.Timer
+        self._timers = {}        # container_id -> threading.Timer (async_timer mode)
+        self._pulse_stops = {}   # container_id -> threading.Event (pulsed mode)
 
-        # container_id -> {"frozen": bool, "frozen_at": float, "last_activity": float}
+        # container_id -> {"frozen": bool, "frozen_at": float, "last_activity": float, "pulsing": bool}
         self._state = {}
-        # S5: Cumulative freeze duration tracking (container_id -> total seconds frozen)
         self._cumulative_freeze_seconds = {}
 
         logger.info(
             "Micro-Freezer initialized (idle_trigger=%.1fs, max_freeze=%dms, "
-            "dry_run=%s, timer_mode=%s, idle_mode=event+fallback)",
-            idle_trigger_seconds, max_freeze_duration_ms, dry_run, self._timer_mode
+            "dry_run=%s, timer_mode=%s, pulse=%dms/%dms)",
+            idle_trigger_seconds, max_freeze_duration_ms, dry_run,
+            self._timer_mode, self._pulse_freeze_ms, self._pulse_thaw_ms,
         )
 
     def set_watchdog(self, watchdog):
-        """Attach WatchdogThaw instance for automatic background thawing after max_freeze_ms."""
+        """Attach WatchdogThaw instance for automatic background thawing safety net."""
         self._watchdog = watchdog
 
     def record_activity(self, container_id: str):
-        """Record that a container had activity (request, I/O, etc.)."""
+        """Record that a container had activity (request, I/O, etc.) — stops freeze/pulse immediately."""
         now = time.time()
-        if container_id not in self._state:
-            self._state[container_id] = {
-                "frozen": False,
-                "frozen_at": 0.0,
-                "last_activity": now,
-            }
-        else:
-            self._state[container_id]["last_activity"] = now
-
-            # If container was frozen and now has activity → thaw it
-            if self._state[container_id]["frozen"]:
-                self._thaw(container_id, reason="new_activity")
+        should_thaw = False
+        with self._lock:
+            if container_id not in self._state:
+                self._state[container_id] = {
+                    "frozen": False, "frozen_at": 0.0, "last_activity": now, "pulsing": False,
+                }
+            else:
+                self._state[container_id]["last_activity"] = now
+                if self._state[container_id].get("frozen") or self._state[container_id].get("pulsing"):
+                    should_thaw = True
+        if should_thaw:
+            self._thaw(container_id, reason="new_activity")
 
     def evaluate(self, container_name: str, container_id: str,
                  priority: bool, cpu_percent: float) -> dict:
         """
-        Evaluate whether a container should be frozen.
-        
-        Args:
-            container_name: Human-readable name.
-            container_id: Docker container long ID.
-            priority: True if priority (never freeze).
-            cpu_percent: Current CPU utilization.
-            
-        Returns:
-            {"action": str, "reason": str}
-            action: "none", "freeze", "thaw", "defer"
+        Evaluate whether a container should be frozen or thawed.
+        Returns: {"action": "none"|"freeze"|"thaw"|"defer", "reason": str}
         """
-        # Never freeze priority containers (databases)
         if priority:
             return {"action": "none", "reason": "priority_exempt"}
 
         now = time.time()
         state = self._state.get(container_id)
-
         if state is None:
             self._state[container_id] = {
-                "frozen": False, "frozen_at": 0.0, "last_activity": now,
+                "frozen": False, "frozen_at": 0.0, "last_activity": now, "pulsing": False,
             }
             return {"action": "none", "reason": "first_seen"}
 
-        # If already frozen, check if max duration exceeded → force thaw
+        # If pulsing is already active in background and container is still idle -> keep pulsing
+        if state.get("pulsing"):
+            if cpu_percent > 1.0:
+                self._thaw(container_id, reason="cpu_activity_detected")
+                return {"action": "thaw", "reason": "cpu_activity_detected"}
+            return {"action": "freeze", "reason": "pulsed_idle_active"}
+
+        # If single-shot frozen, check max duration -> force thaw
         if state["frozen"]:
-            frozen_duration_ms = (now - state["frozen_at"]) * 1000
+            frozen_duration_ms = (now - state["frozen_at"]) * 1000.0
             if frozen_duration_ms >= self._max_freeze_ms:
                 self._thaw(container_id, reason="max_duration_reached")
                 return {"action": "thaw", "reason": f"max_duration:{frozen_duration_ms:.0f}ms"}
             return {"action": "none", "reason": "already_frozen"}
 
-        # Check idle duration
         idle_duration = now - state["last_activity"]
-
-        # === Event-Driven + CPU-Idle Detection (Gap #2) ===
-        # Primary: check cgroup.events 'populated' field OR near-zero CPU (< 1.0%)
-        # Note: Long-running servers (e.g. uvicorn) always keep populated=1 because
-        # worker processes stay alive in the cgroup even when 100% idle.
-        # Therefore, a container is idle-eligible if idle_duration >= _idle_trigger
-        # AND (populated == False OR cpu_percent <= 1.0).
         populated = self._check_populated(container_id)
         if idle_duration < self._idle_trigger:
             return {"action": "none", "reason": f"not_idle_enough:{idle_duration:.1f}s"}
         if populated is True and cpu_percent > 1.0:
             return {"action": "none", "reason": "populated_active"}
 
-        # Container is idle long enough → check safety before freezing
-        # SAFETY CHECK: no uncommitted database transaction in flight
         if self._ebpf_sensor and self._ebpf_sensor.has_open_connections(container_id):
-            logger.debug(
-                "[DEFER] %s has open connections — deferring freeze until transaction completes",
-                container_name
-            )
+            logger.debug("[DEFER] %s has open connections — deferring freeze", container_name)
             return {"action": "defer", "reason": "open_connections"}
 
-        # Safe to freeze
         self._freeze(container_name, container_id)
         return {"action": "freeze", "reason": f"idle:{idle_duration:.1f}s"}
 
-    def _freeze(self, container_name: str, container_id: str):
-        """Write 1 to cgroup.freeze to drop container to 0% CPU."""
+    def _write_freeze_file(self, container_name: str, container_id: str, val: str) -> bool:
         freeze_path = self._get_freeze_path(container_id)
-        if not freeze_path and not self._dry_run:
-            logger.warning("Cannot freeze %s: cgroup.freeze path not found", container_name)
+        if not freeze_path:
+            if not self._dry_run:
+                logger.warning("Cannot write cgroup.freeze=%s for %s: path not found", val, container_name)
+                return False
+            return True
+        if self._dry_run:
+            return True
+        try:
+            with open(freeze_path, "w") as f:
+                f.write(val)
+            return True
+        except OSError as e:
+            logger.error("Failed writing cgroup.freeze=%s for %s: %s", val, container_name, e)
+            return False
+
+    def _freeze(self, container_name: str, container_id: str):
+        """Freeze container (pulsed duty-cycle, async_timer, or tick_based)."""
+        if self._timer_mode == "pulsed":
+            self._start_pulsed_freeze(container_name, container_id)
             return
 
+        if not self._write_freeze_file(container_name, container_id, "1"):
+            return
         if self._dry_run:
-            logger.info("[DRY-RUN] Would FREEZE %s via %s", container_name, freeze_path or "<dry-run>")
+            logger.info("[DRY-RUN] Would FREEZE %s", container_name)
         else:
-            try:
-                with open(freeze_path, "w") as f:
-                    f.write("1")
-                logger.info("[FROZEN] %s → 0%% CPU (cgroup.freeze=1)", container_name)
-            except OSError as e:
-                logger.error("Failed to freeze %s: %s", container_name, e)
-                return
+            logger.info("[FROZEN] %s → 0%% CPU (cgroup.freeze=1)", container_name)
 
         with self._lock:
             self._state[container_id]["frozen"] = True
             self._state[container_id]["frozen_at"] = time.time()
             if self._timer_mode == "async_timer" and self._max_freeze_ms > 0:
                 self._cancel_timer_locked(container_id)
-                delay_s = self._max_freeze_ms / 1000.0
-                t = threading.Timer(delay_s, self._async_auto_thaw, args=(container_id,))
+                t = threading.Timer(self._max_freeze_ms / 1000.0, self._async_auto_thaw, args=(container_id,))
                 t.daemon = True
                 t.name = f"hecf-thaw-{container_id[:8]}"
                 self._timers[container_id] = t
@@ -185,8 +162,76 @@ class MicroFreezer:
         if self._watchdog:
             self._watchdog.track_freeze(container_id)
 
+    def _start_pulsed_freeze(self, container_name: str, container_id: str):
+        """Start SLA-safe pulsed duty-cycle freeze (e.g. 400ms frozen / 100ms awake)."""
+        with self._lock:
+            if container_id in self._pulse_stops:
+                return
+            stop_ev = threading.Event()
+            self._pulse_stops[container_id] = stop_ev
+            self._state[container_id]["pulsing"] = True
+
+        logger.info(
+            "[PULSED-FREEZE] Started for %s (%dms frozen / %dms awake, duty=%.0f%%)",
+            container_name, self._pulse_freeze_ms, self._pulse_thaw_ms,
+            (self._pulse_freeze_ms / (self._pulse_freeze_ms + self._pulse_thaw_ms)) * 100.0,
+        )
+        t = threading.Thread(
+            target=self._pulse_loop,
+            args=(container_name, container_id, stop_ev),
+            daemon=True,
+            name=f"hecf-pulse-{container_id[:8]}",
+        )
+        t.start()
+
+    def _pulse_loop(self, container_name: str, container_id: str, stop_ev: threading.Event):
+        freeze_s = self._pulse_freeze_ms / 1000.0
+        thaw_s = self._pulse_thaw_ms / 1000.0
+        try:
+            while not stop_ev.is_set():
+                if not self._write_freeze_file(container_name, container_id, "1"):
+                    break
+                t_start = time.time()
+                with self._lock:
+                    if container_id in self._state:
+                        self._state[container_id]["frozen"] = True
+                        self._state[container_id]["frozen_at"] = t_start
+                if self._watchdog:
+                    self._watchdog.track_freeze(container_id)
+
+                # Wait freeze window (interruptible in <1ms if stop_ev is set)
+                interrupted = stop_ev.wait(freeze_s)
+
+                # Thaw sub-cycle and accumulate exact frozen duration
+                self._write_freeze_file(container_name, container_id, "0")
+                elapsed = max(0.0, time.time() - t_start)
+                with self._lock:
+                    if container_id in self._state:
+                        self._state[container_id]["frozen"] = False
+                        self._state[container_id]["frozen_at"] = 0.0
+                    self._cumulative_freeze_seconds[container_id] = (
+                        self._cumulative_freeze_seconds.get(container_id, 0.0) + elapsed
+                    )
+                if self._watchdog:
+                    self._watchdog.track_thaw(container_id)
+
+                if interrupted or stop_ev.is_set():
+                    break
+                # Awake window so kernel TCP backlog drains within SLA
+                if stop_ev.wait(thaw_s):
+                    break
+        finally:
+            self._write_freeze_file(container_name, container_id, "0")
+            with self._lock:
+                self._pulse_stops.pop(container_id, None)
+                if container_id in self._state:
+                    self._state[container_id]["frozen"] = False
+                    self._state[container_id]["frozen_at"] = 0.0
+                    self._state[container_id]["pulsing"] = False
+            if self._watchdog:
+                self._watchdog.track_thaw(container_id)
+
     def _async_auto_thaw(self, container_id: str):
-        """Non-blocking timer callback to thaw precisely at max_freeze_duration_ms."""
         if self.is_frozen(container_id):
             self._thaw(container_id, reason="async_max_duration_reached")
 
@@ -196,20 +241,27 @@ class MicroFreezer:
             timer.cancel()
 
     def _thaw(self, container_id: str, reason: str = ""):
-        """Write 0 to cgroup.freeze to resume container (sub-1ms)."""
+        """Write 0 to cgroup.freeze and stop any active timer/pulse loop (sub-1ms)."""
         with self._lock:
             self._cancel_timer_locked(container_id)
+            stop_ev = self._pulse_stops.pop(container_id, None)
+            if stop_ev is not None:
+                stop_ev.set()
             state = self._state.get(container_id)
-            if not state or not state.get("frozen"):
+            if not state:
                 return
-            if state.get("frozen_at", 0) > 0:
-                freeze_duration = time.time() - state["frozen_at"]
-                prev_total = self._cumulative_freeze_seconds.get(container_id, 0.0)
-                self._cumulative_freeze_seconds[container_id] = prev_total + freeze_duration
-
-            # Always update internal state first — even if the file doesn't exist
+            was_frozen = bool(state.get("frozen"))
+            was_pulsing = bool(state.get("pulsing"))
+            if not was_frozen and not was_pulsing:
+                return
+            if was_frozen and state.get("frozen_at", 0) > 0:
+                freeze_duration = max(0.0, time.time() - state["frozen_at"])
+                self._cumulative_freeze_seconds[container_id] = (
+                    self._cumulative_freeze_seconds.get(container_id, 0.0) + freeze_duration
+                )
             state["frozen"] = False
             state["frozen_at"] = 0.0
+            state["pulsing"] = False
 
         if self._watchdog:
             self._watchdog.track_thaw(container_id)
@@ -230,7 +282,6 @@ class MicroFreezer:
                 logger.error("Failed to thaw %s: %s", container_id[:12], e)
 
     def _get_freeze_path(self, container_id: str) -> str:
-        """Find the cgroup.freeze file for a container."""
         paths = [
             f"/sys/fs/cgroup/system.slice/docker-{container_id}.scope/cgroup.freeze",
             f"/sys/fs/cgroup/docker/{container_id}/cgroup.freeze",
@@ -245,42 +296,36 @@ class MicroFreezer:
         return None
 
     def is_frozen(self, container_id: str) -> bool:
-        """Check if a container is currently frozen."""
-        state = self._state.get(container_id)
-        return state is not None and state.get("frozen", False)
+        """Return True if container is currently frozen or actively duty-cycle pulsing."""
+        with self._lock:
+            state = self._state.get(container_id)
+            return state is not None and bool(state.get("frozen") or state.get("pulsing"))
 
     def get_cumulative_freeze_seconds(self, container_id: str) -> float:
-        """S5: Return total seconds this container has spent frozen (cumulative)."""
-        total = self._cumulative_freeze_seconds.get(container_id, 0.0)
-        # Add current freeze duration if still frozen
-        state = self._state.get(container_id)
-        if state and state.get("frozen") and state.get("frozen_at", 0) > 0:
-            total += time.time() - state["frozen_at"]
-        return round(total, 3)
+        with self._lock:
+            total = self._cumulative_freeze_seconds.get(container_id, 0.0)
+            state = self._state.get(container_id)
+            if state and state.get("frozen") and state.get("frozen_at", 0) > 0:
+                total += max(0.0, time.time() - state["frozen_at"])
+            return round(total, 3)
 
     def thaw_all(self):
-        """Emergency thaw: unfreeze all containers."""
-        for cid, state in self._state.items():
-            if state["frozen"]:
-                self._thaw(cid, reason="emergency_thaw_all")
+        with self._lock:
+            cids = [cid for cid, st in self._state.items() if st.get("frozen") or st.get("pulsing")]
+        for cid in cids:
+            self._thaw(cid, reason="emergency_thaw_all")
 
     def cleanup(self, active_containers_ids: set):
-        """Remove state and cancel timers for disappeared containers."""
-        dead = [cid for cid in list(self._state.keys()) if cid not in active_containers_ids]
+        with self._lock:
+            dead = [cid for cid in list(self._state.keys()) if cid not in active_containers_ids]
         for cid in dead:
-            if self._state.get(cid, {}).get("frozen"):
-                self._thaw(cid, reason="container_disappeared")
+            self._thaw(cid, reason="container_disappeared")
             with self._lock:
                 self._cancel_timer_locked(cid)
                 self._state.pop(cid, None)
                 self._cumulative_freeze_seconds.pop(cid, None)
 
     def _check_populated(self, container_id: str):
-        """
-        Read cgroup.events 'populated' field (Gap #2).
-        Returns True if populated (processes active), False if depopulated,
-        None if cgroup.events is unavailable.
-        """
         events_path = self._get_events_path(container_id)
         if not events_path:
             return None
@@ -294,7 +339,6 @@ class MicroFreezer:
         return None
 
     def _get_events_path(self, container_id: str) -> str:
-        """Find the cgroup.events file for a container."""
         paths = [
             f"/sys/fs/cgroup/system.slice/docker-{container_id}.scope/cgroup.events",
             f"/sys/fs/cgroup/docker/{container_id}/cgroup.events",

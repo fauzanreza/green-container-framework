@@ -130,7 +130,7 @@ Full technical spec: `architecture.md` §3.
     CPU threshold automatically lowers to 75.0% for early alertness.
   - **Derivative Pre-emptive Trigger:** `d(EMA)/dt > 5.0` CPU-points/sample AND `EMA > 50%`
     throttles proactively before the hard threshold is reached.
-  - **3B. Tier Detection:** Single sliding window (`TIER_WINDOW` = 120 samples); `spike_ratio = P95/P50`.
+  - **3B. Tier Detection:** $O(1)$ `deque(maxlen=120)` sliding window with optional $O(1)$ **P² Online Quantile Estimator** (`HECF_USE_P2_QUANTILE`); `spike_ratio = P95/P50`.
     - Cold-start fallback: forces **Tier 2 (Balanced)** for the first 10 samples.
     - Tier 1 (Aggressive): ratio > 2.0
     - Tier 2 (Balanced): 1.5 ≤ ratio ≤ 2.0
@@ -138,10 +138,9 @@ Full technical spec: `architecture.md` §3.
   - **3C. Prediction:** Fixed-alpha EMA (`alpha = 0.2`), O(1) time and memory. Fine-tunes Guardrail
     threshold sensitivity ahead of time and provides the derivative signal.
   - **Symmetric Hysteresis:** tier transitions (up or down) require 3 consecutive samples (`TIER_HYSTERESIS_SAMPLES`). Revised from asymmetric 1/5 after experiments showed slow de-escalation held throttling too long and violated the Spike SLA.
-  - **PSI Internal Signal:** `cpu.pressure` `some avg10` supplements the Guardrail's
-    CPU/RAM thresholds as an internal control signal (not a new tracked metric).
-  - **Pre-emptive Scale-Up:** When Guardrail is normal but `spike_ratio > 1.5`, `action = PREEMPTIVE_SCALEUP`
-    releases CPU quota (`quota = -1`), preventing throttling from degrading latency during sudden bursts.
+  - **PSI Internal Signal & PSI-Guided AIMD Quota Controller:** `cpu.pressure` (`some avg10`) both supplements the Guardrail and drives a continuous AIMD quota controller (`HECF_PSI_AIMD_ENABLED=true`) that tightens CPU ceilings toward EMA demand when `PSI < 5.0` (avoiding wasteful Turbo Boost P-states) and expands quota rapidly when `PSI > 15.0` to keep P95 < 500 ms.
+  - **Dynamic Core Consolidation (`cpuset.cpus`):** pins low-load non-priority containers (`EMA < 45%`) to a single core (`"0"`) so idle physical cores enter Intel C6/C7 deep sleep states, restoring all host CPUs immediately under load.
+  - **Pre-emptive Scale-Up (Bounded Rising-Edge):** When Guardrail is normal, `action = PREEMPTIVE_SCALEUP` releases CPU quota (`quota = -1`) **only** when `spike_ratio > 1.5` AND rising-edge `0.5 < d(EMA)/dt <= 5.0`, capped at **`PREEMPTIVE_MAX_CYCLES = 2`** consecutive cycles followed by **`PREEMPTIVE_COOLDOWN_CYCLES = 3`** so Tier 1 (`AGGRESSIVE`) and Tier 2 (`BALANCED`) are never starved.
 
 - **Layer 4: Adaptive Resource Shaping**
   - Translates Layer 3 decisions into live cgroups v2 parameter updates (`cpu.max`,
@@ -152,7 +151,7 @@ Full technical spec: `architecture.md` §3.
   - **Micro-Freezing:** when a non-priority container is idle (no inbound requests)
     for ≥0.8 seconds, Layer 4 writes `cgroup.freeze = 1` to drop CPU usage to exactly
     **0%** while keeping the container resident in RAM, and triggers `memory.reclaim` (kernel ≥ 6.1) to free page cache. On the next request, the
-    container thaws in **<1ms**. Hard cap: 1000ms per freeze cycle (enforced both during polling and asynchronously via the `WatchdogThaw` background thread).
+    container thaws in **<1ms**. Hard cap: 1000ms per freeze cycle, configurable via `MICRO_FREEZE_TIMER_MODE` (`"async_timer"` default for non-blocking sub-second `threading.Timer` precision thaw so episodes never accumulate ~30s across polling ticks, or `"tick_based"`), backed by the `WatchdogThaw` background thread.
     Uses **Hybrid Event-Driven + CPU-Idle Detection** (`cgroup.events populated 0` or `cpu_percent ≤ 1.0%` after `idle_trigger_seconds`),
     ensuring persistent web worker processes (`uvicorn`) can still be micro-frozen during silent windows while eliminating false-idle triggers.
   - **zram-as-swap + `memory.swap.max`:** verifies zram-backed swap at cold start;
@@ -204,11 +203,13 @@ HECF measures and reports its **own** CPU/RAM consumption directly from its own 
 ("Framework Overhead"), separate from the containers it manages. Target: **<5%** of
 total server capacity. Required to validate Hypothesis H2 and answer RQ1.
 
-#### 4.4 Real-time Metrics Dashboard
+#### 4.4 Real-time Metrics Dashboard & OWASP Security
 
-- **Production-grade Gunicorn server** (1 worker × 2 threads, port 8092) — replaces
-  the Flask dev server to handle concurrent browser/API requests with minimal memory footprint,
-  reading the last ~200 rows of `metrics.csv` using efficient tail-read.
+- **Production-grade Gunicorn server** (1 worker × 2 threads, port 8092, bound to **`127.0.0.1`** by default behind a TLS reverse proxy / VPN) reading the last ~200 rows of `metrics.csv` via tail-read.
+- **OWASP Authentication, RBAC, TOTP MFA & Audit Trail (`framework/dashboard_auth.py` + Browser UI):**
+  - Read-only telemetry endpoints by default (`viewer` role / `HECF_DASHBOARD_PUBLIC_READ=true`).
+  - Mutating endpoints (`POST /api/targets`, `/api/toggle`, `/api/priorities`, `/api/mode`) require `admin` role + **RFC 6238 TOTP MFA** (with single-use replay protection), PBKDF2-SHA256 password hashing, brute-force temporary lockout (`429` + `Retry-After`), `HttpOnly; SameSite=Strict` cookies + Bearer tokens, OWASP secure headers, and structured JSONL audit logging (`dashboard_audit.log`).
+  - Integrated Browser UI modals for **Admin Login + 6-digit TOTP MFA** and **Audit Log Viewer**.
 - Visualizes exactly the **5 evaluation metrics** defined in §9.
 - No historical database; live aggregation from `metrics.csv` only.
 - Container action states visible in the tracking table (e.g., MICRO_FREEZE,
@@ -239,9 +240,7 @@ Runtime-selectable mode via environment variable:
 - **Strict Library Constraints:** MUST NOT use Pandas, Scikit-Learn, PyTorch, or
   TensorFlow. Computation must be standard library + NumPy only. No ARIMA, ETS, or
   PROPHET-style forecasting.
-- **Privileged Isolation:** HECF runs in its own Docker Compose service in
-  privileged mode with mounts to `/var/run/docker.sock`, `/sys/fs/cgroup`,
-  `/sys/class/powercap/` (optional), and `/sys/class/hwmon/` (optional).
+- **Least-Privilege Isolation (CIS Docker Benchmark v1.8.0):** HECF runs **without `--privileged`**, using `cap_drop: [ALL]`, minimum Linux capabilities (`DAC_OVERRIDE`, `SYS_RESOURCE`, `SYS_PTRACE`), `no-new-privileges:true`, and restricted mounts (`/var/run/docker.sock`, `/sys/fs/cgroup:rw`, `/sys/class/powercap:ro`). Dashboard binds to `127.0.0.1:8092` by default.
 - **Configurability:** all thresholds, window sizes, and constants centralized in
   `config.py` and independently overridable at runtime for the ±20% sensitivity sweep.
 - **No environmental/carbon claims** anywhere in code, UI, logs, or docs.
@@ -293,7 +292,7 @@ Runtime-selectable mode via environment variable:
   1. **Stage A — Pilot Study (Completed, 72 runs / 24 hours):** 20 minutes per run (5-minute warm-up excluded, 15-minute steady-state evaluation), replicated 3× across `2 conditions × 3 HttpArena workload types × 4 load levels = 72 executions` (`experiments/run_experiment.py`). Served to diagnose initial open-mode and load-generation bottlenecks.
   2. **Stage B — Proof-of-Concept / PoC (24 runs / 6.4 hours):** Randomized Complete Block Design (RCBD) of `4 modes (default_docker, static_cap, reactive_only, full_hecf) × 6 blocks = 24 runs` on `bench-json` (`targets.json = ["bench-json"]`), 16 minutes per run (4m Idle, 4m Steady, 4m Microburst, 4m Overload via headless Locust) with pre-run manipulation checks (`scripts/run_experiment_24runs.sh`). $n = 6$ blocks provides the minimum statistical power for a two-sided Paired Wilcoxon test to reach $p = 0.03125 < 0.05$.
   3. **Stage B+ — Main Experiment (72 runs / 19.2 hours):** Executed only after Stage B passes Gate 2 verification (Guardrail, Tier 1, Micro-Freeze triggers, RAPL delta $\ge 2\text{ W}$, overhead $< 5\%$, zero failure, Wilcoxon $p < 0.05$). Runs `4 modes × 6 blocks × 3 replications = 72 runs` (`REPLICATIONS=3 ./scripts/run_experiment_24runs.sh`) to establish stable Cohen's $d$ and 95% CI for primary H1 & H2 claims.
-  4. **Stage C — Future Work (~216 runs / ~57 hours):** Full multi-workload and multi-profile expansion documented in Bab V.
+  4. **Stage C — Open-Loop Fixed-RPS, Multi-Workload & Scenario 2 (`scripts/run_stage_c_experiment.sh`, `STAGE_C_DEPLOYMENT_CHECKLIST.md`):** Adds open-loop `constant_throughput()` arrival rate (eliminating RPS confounding for `E_req_mJ`), multi-workload sharp bursts (`WORKLOAD_TYPE=all`), `static_cap` sweep (`50%`, `60%`, `80%`), `listen(2)` accept-queue stress test (`scripts/test_accept_queue_freeze.py`), and Scenario 2 (`2 vCPU / 2 GB RAM`, `>= 12` blocks) + VPS/Raspberry Pi validation checklist.
 - **External Literature Comparator:** **BrownoutCon** (Klein et al.) — used as a directional/ratio comparator (saved 44% energy by deactivating optional containers in a Docker Swarm cluster, but degraded mean response time by $2.4\times$).
 
 ---

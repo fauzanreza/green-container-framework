@@ -23,7 +23,7 @@ from .monitor       import Monitor, get_adaptive_interval
 from .guardrail     import Guardrail
 from .tier_detector import TierDetector
 from .predictor     import EMAPredictor
-from .shaper        import shape_container, reclaim_memory
+from .shaper        import shape_container, reclaim_memory, consolidate_cores
 from .energy        import estimate_all
 from .overhead_tracker import OverheadTracker
 from .modes         import OperationMode
@@ -44,6 +44,18 @@ from .config        import (
     MICRO_FREEZE_IDLE_TRIGGER_S,
     MICRO_FREEZE_MAX_DURATION_MS,
     MICRO_FREEZE_TIMER_MODE,
+    MICRO_FREEZE_PULSE_FREEZE_MS,
+    MICRO_FREEZE_PULSE_THAW_MS,
+    CPU_PERIOD,
+    PSI_AIMD_ENABLED,
+    PSI_AIMD_LOW_THRESHOLD,
+    PSI_AIMD_HIGH_THRESHOLD,
+    PSI_AIMD_MIN_CORES,
+    PSI_AIMD_MAX_CORES,
+    PSI_AIMD_GUARDRAIL_CORES,
+    CORE_CONSOLIDATION_ENABLED,
+    CORE_CONSOLIDATION_EMA_THRESHOLD,
+    CORE_CONSOLIDATION_PIN_CPUS,
     PREEMPTIVE_MAX_CYCLES,
     PREEMPTIVE_COOLDOWN_CYCLES,
     PREEMPTIVE_DERIV_MIN,
@@ -146,6 +158,8 @@ def _init_security(host_profile: dict):
             ebpf_sensor=ebpf,
             dry_run=DRY_RUN,
             timer_mode=MICRO_FREEZE_TIMER_MODE,
+            pulse_freeze_ms=MICRO_FREEZE_PULSE_FREEZE_MS,
+            pulse_thaw_ms=MICRO_FREEZE_PULSE_THAW_MS,
         )
 
         # Layer 4: TCP Backlog check (cold-start pre-flight)
@@ -252,6 +266,67 @@ def decide_full_hecf_action(
         return "SOFT", CPU_QUOTA_SOFT, None, tier_str
 
 
+def compute_psi_aimd_quota(
+    name: str,
+    action: str,
+    base_quota: int,
+    ema_pred: float,
+    psi_some_avg10: float | None,
+    aimd_state: dict,
+    cpu_period: int = CPU_PERIOD,
+    min_cores: float = PSI_AIMD_MIN_CORES,
+    max_cores: float = PSI_AIMD_MAX_CORES,
+    guardrail_cores: float = PSI_AIMD_GUARDRAIL_CORES,
+    psi_low: float = PSI_AIMD_LOW_THRESHOLD,
+    psi_high: float = PSI_AIMD_HIGH_THRESHOLD,
+) -> int:
+    """
+    PSI-Guided AIMD Continuous Quota Controller (full_hecf only).
+    Uses kernel `cpu.pressure` (PSI some avg10) as a direct latency-queue proxy:
+      - PREEMPTIVE_SCALEUP: immediately releases quota (-1) and resets state to max_cores.
+      - GUARDRAIL: tightens to `guardrail_cores` (0.65 core) when PSI <= psi_high,
+        or relaxes to 0.80 core when PSI > psi_high to protect SLA P95 < 500 ms.
+      - AGGRESSIVE / BALANCED / SOFT: tracks `EMA * (1 + headroom)` ceiling to prevent
+        wasteful Turbo Boost P-states, tightening when PSI < psi_low and expanding
+        rapidly (x1.25) whenever PSI > psi_high.
+    """
+    if action == "PREEMPTIVE_SCALEUP":
+        aimd_state[name] = max_cores
+        return CPU_QUOTA_SOFT
+
+    if action == "GUARDRAIL":
+        if psi_some_avg10 is not None and psi_some_avg10 > psi_high:
+            cores = max(guardrail_cores, min(max_cores, 0.80))
+        else:
+            cores = guardrail_cores
+        aimd_state[name] = cores
+        return int(round(cores * cpu_period))
+
+    if action not in ("AGGRESSIVE", "BALANCED", "SOFT"):
+        return base_quota
+
+    headroom_map = {"AGGRESSIVE": 0.15, "BALANCED": 0.22, "SOFT": 0.25}
+    cap_map = {"AGGRESSIVE": min(max_cores, 0.70), "BALANCED": min(max_cores, 0.80), "SOFT": max_cores}
+    headroom = headroom_map[action]
+    tier_cap = cap_map[action]
+
+    ema_cores = max(min_cores, min(tier_cap, (max(0.0, float(ema_pred)) / 100.0) * (1.0 + headroom)))
+    prev_cores = aimd_state.get(name, tier_cap)
+
+    if psi_some_avg10 is not None and psi_some_avg10 > psi_high:
+        # CPU contention rising -> multiplicative increase to protect P95 < 500ms SLA
+        new_cores = min(max_cores, max(prev_cores * 1.25, ema_cores + 0.15))
+    elif psi_some_avg10 is None or psi_some_avg10 < psi_low:
+        # CPU queue idle/healthy -> tighten smoothly toward EMA-tracked ceiling
+        new_cores = max(min_cores, min(prev_cores * 0.90, ema_cores))
+    else:
+        # Moderate PSI (psi_low..psi_high) -> hold steady around max(prev, ema_cores)
+        new_cores = max(min_cores, min(tier_cap, max(prev_cores, ema_cores)))
+
+    aimd_state[name] = round(new_cores, 4)
+    return int(round(new_cores * cpu_period))
+
+
 def main():
     logger.info("=" * 60)
     logger.info("HECF v2.1 — Hybrid Energy-Aware Container Framework")
@@ -287,6 +362,7 @@ def main():
     predictor = EMAPredictor()
     overhead_tracker = OverheadTracker(cpu_count=cpu_count)
     preemptive_state = {}
+    aimd_state = {}
 
     current_interval = SAMPLING_INTERVAL_LOW
     logger.info("Framework started. Waiting %d seconds for first sample...", current_interval)
@@ -459,6 +535,16 @@ def main():
                     ema_derivative=ema_derivative,
                     preemptive_state=preemptive_state,
                 )
+                if PSI_AIMD_ENABLED:
+                    psi_val = Guardrail._read_psi(cgroup_path) if cgroup_path else None
+                    quota = compute_psi_aimd_quota(
+                        name=name,
+                        action=action,
+                        base_quota=quota,
+                        ema_pred=ema_pred,
+                        psi_some_avg10=psi_val,
+                        aimd_state=aimd_state,
+                    )
 
             # === Security Layer 4: Micro-Freezing (if enabled, ONLY in full_hecf mode) ===
             is_currently_frozen = False
@@ -487,13 +573,24 @@ def main():
                 is_currently_frozen = mf.is_frozen(cid)
                 cumulative_freeze_s = mf.get_cumulative_freeze_seconds(cid)
 
-            # Layer 4: Shaper — now with memory shaping
+            # Layer 4: Shaper — CPU/memory shaping + dynamic cpuset core consolidation
             if action not in ("MICRO_FREEZE", "EDOS_FREEZE"):
                 shape_container(
                     name, cid, priority, quota,
                     mem_ratio=mem_ratio,
                     host_mem_bytes=host_mem_bytes,
                 )
+                if CORE_CONSOLIDATION_ENABLED and is_active and MODE == OperationMode.FULL_HECF:
+                    should_pin = (
+                        ema_pred < CORE_CONSOLIDATION_EMA_THRESHOLD
+                        and action not in ("GUARDRAIL", "PREEMPTIVE_SCALEUP")
+                    )
+                    consolidate_cores(
+                        name, cid, priority,
+                        consolidate=should_pin,
+                        cpu_count=cpu_count,
+                        pin_cpus=CORE_CONSOLIDATION_PIN_CPUS,
+                    )
 
             # Energy Estimator (Additive CPU + DRAM model)
             energy_data = estimate_all(
@@ -546,6 +643,8 @@ def main():
         predictor.cleanup(seen_containers)
         for dead_name in [k for k in preemptive_state if k not in seen_containers]:
             del preemptive_state[dead_name]
+        for dead_name in [k for k in aimd_state if k not in seen_containers]:
+            del aimd_state[dead_name]
 
         # Security cleanup
         for key in ("ddos_filter", "edos_guard", "sandbox", "zombie_healer"):

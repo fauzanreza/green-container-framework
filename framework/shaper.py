@@ -214,6 +214,52 @@ def _get_zram_size() -> int:
     return 0
 
 
+def consolidate_cores(
+    container_name: str,
+    container_id: str,
+    priority: bool,
+    consolidate: bool,
+    cpu_count: int = 4,
+    pin_cpus: str = "0",
+    dry_run: bool = DRY_RUN,
+) -> bool:
+    """
+    Dynamic Core Consolidation via cgroups v2 `cpuset.cpus`.
+    When a non-priority container has low/moderate load (EMA < threshold),
+    pinning it to a single physical core (e.g. "0") lets the other physical core(s)
+    enter deep Intel C6/C7 sleep states, directly lowering RAPL package Watts.
+    When load rises or under Guardrail/Preemptive Scale-Up, restores all host CPUs ("0-{N-1}").
+    """
+    if priority and consolidate:
+        return True
+
+    target_cpus = str(pin_cpus) if consolidate else (f"0-{max(0, int(cpu_count) - 1)}" if cpu_count > 1 else "0")
+    if dry_run:
+        logger.debug("[DRY-RUN] %s: cpuset.cpus=%s", container_name, target_cpus)
+        return True
+
+    cgroup_path = get_cgroup_path(container_id)
+    if not cgroup_path:
+        return False
+
+    cpuset_path = os.path.join(cgroup_path, "cpuset.cpus")
+    if not os.path.exists(cpuset_path):
+        return False
+
+    try:
+        with open(cpuset_path, "r") as f:
+            current = f.read().strip()
+        if current == target_cpus:
+            return True
+        with open(cpuset_path, "w") as f:
+            f.write(target_cpus)
+        logger.info("Core consolidation %s: cpuset.cpus=%s", container_name, target_cpus)
+        return True
+    except OSError as e:
+        logger.debug("cpuset.cpus not writable for %s: %s", container_name, e)
+        return False
+
+
 def reclaim_memory(container_id: str, container_name: str) -> bool:
     """
     C7: Proactive memory reclaim via cgroups v2 memory.reclaim (kernel ≥ 6.1).

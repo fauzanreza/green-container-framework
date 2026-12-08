@@ -10,7 +10,9 @@
 ### 1. System Architecture Overview
 
 HECF follows a strictly decentralized, decoupled, and modular architecture. It is
-deployed as a standalone, privileged Docker container that observes, predicts, and
+deployed as a standalone, **least-privilege** Docker container (CIS Docker Benchmark v1.8.0:
+`cap_drop: [ALL]`, minimum Linux capabilities `DAC_OVERRIDE`, `SYS_RESOURCE`, `SYS_PTRACE`,
+and `no-new-privileges:true` — without `--privileged`) that observes, predicts, and
 shapes other containers running on the same host daemon — operating as a
 **closed-loop control system (MAPE-K)** directly at the Linux kernel level via
 **cgroups v2**.
@@ -167,7 +169,7 @@ The centralized decision layer combining reactive, analytic, and proactive contr
     elevated (logged as `GUARDRAIL+PSI`). PSI is NOT a new tracked metric.
 
 - **3B. Tier Detector (`framework/tier_detector.py`)** — *analytic*
-  - **Single-Window Architecture:** one sliding window of `TIER_WINDOW` = 120 samples per container.
+  - **O(1) Circular Buffer & Optional P² Online Quantile:** uses `collections.deque(maxlen=120)` for $O(1)$ append/eviction, plus an optional $O(1)$-time / $O(1)$-memory **P² Online Quantile Estimator** (Jain & Chlamtac, 1985; `HECF_USE_P2_QUANTILE=true`) for streaming P50/P95 estimation without storing full arrays.
   - **Cold-Start Fallback:** for the first `COLD_START_SAMPLES = 10` samples, forces **Tier 2 (Balanced)**.
   - Computes `spike_ratio = P95 / P50` of CPU utilization via `numpy.percentile()`.
 
@@ -188,11 +190,10 @@ The centralized decision layer combining reactive, analytic, and proactive contr
   - O(1) time and memory per update.
   - Provides the `d(EMA)/dt` derivative signal to the Guardrail for pre-emptive throttling.
 
-- **Mode Decision & Pre-emptive Scale-Up (`framework/main.py`):**
-  - In `full_hecf` mode, after checking Guardrail, if `spike_ratio > 1.5`, HECF triggers
-    **`PREEMPTIVE_SCALEUP`** with unlimited quota (`quota = -1`), releasing constraints
-    so sudden traffic storms are handled without SLA breach.
-  - If `spike_ratio ≤ 1.5`, tier shaping (`AGGRESSIVE` / `BALANCED` / `SOFT`) is applied.
+- **Mode Decision, Bounded Pre-emptive Scale-Up, & PSI-Guided AIMD Quota (`framework/main.py`):**
+  - `decide_full_hecf_action()`: `GUARDRAIL` always takes top priority on emergency overload; `PREEMPTIVE_SCALEUP` (`quota = -1`) activates **only on rising-edge spikes** (`spike_ratio > 1.5` AND `0.5 < d(EMA)/dt <= 5.0`), strictly bounded to `PREEMPTIVE_MAX_CYCLES = 2` consecutive cycles + `PREEMPTIVE_COOLDOWN_CYCLES = 3`.
+  - `compute_psi_aimd_quota()` (*`HECF_PSI_AIMD_ENABLED=true`*): replaces coarse 3-step quotas with a continuous closed-loop **PSI-Guided AIMD Controller** using kernel `cpu.pressure` (`some avg10`) as a direct latency-queue proxy: tightens quota toward an EMA-tracked ceiling (`min 0.30 core`, `guardrail 0.65 core`) when `PSI < 5.0` to prevent wasteful Turbo Boost P-states, and expands rapidly (`×1.25`, up to `0.85 core`) when `PSI > 15.0` to protect SLA P95 < 500 ms.
+  - **Dynamic Core Consolidation (`shaper.py` — `consolidate_cores()`):** when `EMA < 45%` (`HECF_CORE_CONSOLIDATION=true`) on non-priority containers in `full_hecf`, pins `cpuset.cpus` to a single core (`"0"`) so idle physical cores enter Intel C6/C7 deep sleep states (directly lowering RAPL package Watts); immediately restores `"0-{N-1}"` when load rises.
 
 #### Layer 4: Adaptive Resource Shaping (`framework/shaper.py`)
 
@@ -227,7 +228,11 @@ Extends Layer 4 shaping with a sub-second, zero-CPU idle mechanism:
   (such as `uvicorn` web servers that keep `populated = 1` while idle) can still enter
   Micro-Freeze safely during silent windows.
 - **Active Memory Reclaim:** Upon freezing, HECF triggers `memory.reclaim` (kernel ≥ 6.1) to proactively free page cache, reducing the frozen container's RAM footprint.
-- **Watchdog Auto-Thaw Integration:** Every freeze operation registers the container with `WatchdogThaw` (`framework/security/watchdog_thaw.py`), which runs on a background daemon thread (0.5s check interval) to guarantee sub-second/bounded thawing if `max_freeze_duration_ms` (1000ms) is reached between main polling cycles.
+- **SLA-Safe Pulsed Duty-Cycle Freeze & Sub-Second Timer (`MICRO_FREEZE_TIMER_MODE`):**
+  - `"pulsed"` *(default)*: runs a non-blocking duty-cycle loop (**400 ms frozen / 100 ms awake** = **80% idle time at 0% CPU**, vs 3.3% single-shot per 30s tick) while strictly bounding worst-case wakeup latency to **$\le 400\text{ ms} < 500\text{ ms}$ SLA**; stops and thaws in `< 1 ms` on new activity.
+  - `"async_timer"`: single-shot non-blocking `threading.Timer` thaw at `MICRO_FREEZE_MAX_DURATION_MS` (1000 ms).
+  - `"tick_based"`: evaluates max freeze duration only on the main polling tick.
+  In all modes, every freeze also registers with `WatchdogThaw` (`framework/security/watchdog_thaw.py`) as an independent safety net.
 - On the next inbound request, `cgroup.freeze = 0` is written, thawing the container
   in **under 1ms**.
 - Hard freeze-duration cap: **1000ms** maximum per cycle (see §5 for why this
@@ -333,11 +338,16 @@ experiment design (see §7):
 | `reactive_only` | Only Layer 3A (Guardrail) active | Isolates Tier Detection + EMA contribution |
 | `full_hecf` | All four layers active | The proposed system (Condition B) |
 
-#### Metrics Dashboard (`dashboard.py`)
+#### Metrics Dashboard (`dashboard.py` & `framework/dashboard_auth.py`)
 
-Independent **Gunicorn/Flask** server (port 8092), configured with 1 worker × 2 threads
-to deliver lightweight, responsive concurrency without unnecessary memory overhead.
+Independent **Gunicorn/Flask** server (port 8092, bound to **`127.0.0.1`** by default for TLS reverse proxy / VPN exposure), configured with 1 worker × 2 threads to deliver lightweight, responsive concurrency without unnecessary memory overhead.
 Ingests `metrics.csv` generated by the HECF core loop (reading the last ~200 rows with tail-read).
+
+- **OWASP Security Controls (Backend + Browser UI):**
+  - **Read-Only Telemetry by Default:** `GET` telemetry endpoints are read-only (`HECF_DASHBOARD_PUBLIC_READ=true` default, or `viewer` role when restricted).
+  - **Authentication, RBAC (`viewer` vs `admin`), & RFC 6238 TOTP MFA (`framework/dashboard_auth.py`, 100% stdlib):** Password hashing via `PBKDF2-HMAC-SHA256` (120,000 iterations), HMAC-SHA256 signed tokens + `HttpOnly; SameSite=Strict` cookies, single-use TOTP replay protection per 30s time step, brute-force temporary lockout (`429 Too Many Requests` + `Retry-After` after `HECF_AUTH_MAX_FAILURES=5`), and OWASP secure HTTP headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api/*`).
+  - **Protected Mutations & Audit Trail:** All mutating endpoints (`POST /api/targets`, `/api/toggle`, `/api/priorities`, `/api/mode`) require `admin` role + verified TOTP MFA and append structured JSON-lines records (*before/after*, actor, role, IP, status) to `dashboard_audit.log` (viewable in the Dashboard's **Audit Log** modal or via `GET /api/audit-logs`).
+  - **Browser UI Integration:** Includes an **Admin Authentication & MFA Modal** (password + 6-digit TOTP) and **Audit Log Modal** directly in the topbar, automatically prompting login on any `401`/`403` mutation attempt.
 
 Visualizes **exactly 5 metrics**: CPU Utilization, Memory/RAM Usage, Energy
 Consumption, Web Latency (SLA), Framework Overhead. No historical database —
@@ -395,7 +405,8 @@ HECF is orchestrated via `docker-compose.yml`.
 
 - **OS requirement:** Linux kernel `≥ 5.10`, **cgroups v2** unified hierarchy.
   Validated on Ubuntu Server LTS; compatible with Rocky Linux 9.
-- **Privilege Requirements:** `privileged: true`, `pid: host`.
+- **Privilege & Capability Requirements (CIS Docker Benchmark v1.8.0):** `pid: host`, `cap_drop: [ALL]`, minimum Linux capabilities `cap_add: [DAC_OVERRIDE, SYS_RESOURCE, SYS_PTRACE]`, and `security_opt: [no-new-privileges:true]` — **`--privileged` is explicitly forbidden**.
+- **Dashboard Security:** bound to `127.0.0.1:8092:8092` by default with `cap_drop: [ALL]`, `no-new-privileges:true`, and `./dashboard_audit.log:/app/dashboard_audit.log`.
 - **Volume Mounts (HECF engine):**
   - `/var/run/docker.sock` — Docker API access
   - `/sys/fs/cgroup` — read/write, cgroups v2 hierarchy (CPU/memory shaping +
@@ -456,8 +467,10 @@ The thesis experimental evaluation is structured into **three distinct stages** 
 3. **Stage B+ — Main Experiment (`REPLICATIONS=3 ./scripts/run_experiment_24runs.sh`, 72 runs / 19.2 hours):**
    Executed **only after Stage B passes Gate 2** (verified Guardrail, Tier 1, Micro-Freeze triggers, RAPL delta $\ge 2\text{ W}$, overhead $< 5\%$, zero HTTP failure, and Wilcoxon $p < 0.05$).
    Expands Stage B with 3 replications (`4 modes × 6 blocks × 3 replications = 72 runs`, 1,152 minutes) to stabilize Cohen's $d$ effect size and 95% confidence intervals for final H1 & H2 thesis claims.
-4. **Stage C — Future Work (~216 runs / ~57 hours, Out of Current Scope):**
-   Full multi-workload generalization across all 3 HttpArena workloads and multi-vCPU scenarios, documented in Bab V as future work.
+4. **Stage C — Open-Loop, Multi-Workload, Static-Cap Sweep & Scenario 2 (`scripts/run_stage_c_experiment.sh`, `STAGE_C_DEPLOYMENT_CHECKLIST.md`):**
+   - **Open-loop constant arrival rate** (`LOAD_MODE=open_loop`, Locust `constant_throughput()`) to equalize RPS across modes and compare energy per request (`E_req_mJ`) without throughput confounding.
+   - **Multi-workload sharp burst** (`WORKLOAD_TYPE=all`: JSON + Static + Async DB), **`static_cap` sweep** (`50%`, `60%`, `80%`), and **`listen(2)` accept-queue stress test** (`scripts/test_accept_queue_freeze.py`) during `MICRO_FREEZE`.
+   - **Scenario 2 RCBD** (`2 vCPU / 2 GB RAM`, `>= 12` blocks) + VPS / Raspberry Pi deployment checklist.
 
 `baselines/` — configuration presets for the 3 internal comparison modes + external literature reference:
 
@@ -470,7 +483,7 @@ The thesis experimental evaluation is structured into **three distinct stages** 
 
 - `preprocess.py` — IQR-based outlier removal, normalization, descriptive stats
   (mean, median, SD, P95, P50, variance).
-- `stats_tests.py` & `scripts/analyze_24runs.py` — exact Paired Wilcoxon signed-rank test, paired Cohen's $d_z$ effect size, 95% CI, and **Holm-Bonferroni** step-down $p$-value adjustment (implemented in 100% Python stdlib / NumPy).
+- `stats_tests.py` & `scripts/analyze_24runs.py` — wrap-around-safe RAPL delta `(max_energy_range_uj - start_uj) + end_uj`, `E_req (mJ/req)` calculation, exact Paired Wilcoxon signed-rank test, paired Cohen's $d_z = \text{mean}(\text{HECF} - \text{Baseline}) / \text{SD}(\text{diff})$, 95% CI, **Holm-Bonferroni** step-down adjustment, and PDF-ready Jupyter notebook generation (continuous 4-phase time axis + `.to_markdown()` plain tables without `Styler`).
 - `energy_latency_product.py` — `ELP = Energy(kWh) × Latency_p95(ms)` per scenario.
 - `sensitivity.py` — sweeps key parameters at ±20% and outputs heatmap-ready data.
 

@@ -1,6 +1,7 @@
 # framework/dashboard_auth.py
 # OWASP-aligned Authentication, RBAC (viewer vs admin), TOTP MFA (RFC 6238),
-# and Audit Logging for HECF Dashboard — 100% Python Standard Library.
+# Brute-Force Lockout, TOTP Replay Protection, and JSONL Audit Logging —
+# 100% Python Standard Library.
 
 import base64
 import hashlib
@@ -9,8 +10,8 @@ import json
 import os
 import secrets
 import struct
+import threading
 import time
-from functools import wraps
 
 
 def _pbkdf2_hash(password: str, salt: bytes, iterations: int = 120_000) -> str:
@@ -35,7 +36,6 @@ def generate_totp(secret_b32: str, for_time: float = None, step: int = 30, digit
     """Generate RFC 6238 TOTP code using HMAC-SHA1 (stdlib only)."""
     t = time.time() if for_time is None else float(for_time)
     counter = int(t // step)
-    # Pad Base32 secret if unpadded
     normalized = secret_b32.strip().upper().replace(" ", "")
     padding = (-len(normalized)) % 8
     key = base64.b32decode(normalized + ("=" * padding))
@@ -46,43 +46,62 @@ def generate_totp(secret_b32: str, for_time: float = None, step: int = 30, digit
     return str(code_int % (10 ** digits)).zfill(digits)
 
 
-def verify_totp(secret_b32: str, code: str, for_time: float = None, step: int = 30, window: int = 1) -> bool:
-    """Verify RFC 6238 TOTP code with ±window time-step tolerance."""
+def verify_totp_with_step(
+    secret_b32: str, code: str, for_time: float = None, step: int = 30, window: int = 1
+) -> tuple[bool, int | None]:
+    """Verify RFC 6238 TOTP code and return (valid, matched_time_step)."""
     if not secret_b32 or not code:
-        return False
+        return False, None
     code_clean = str(code).strip()
     if not code_clean.isdigit():
-        return False
+        return False, None
     base_t = time.time() if for_time is None else float(for_time)
+    base_step = int(base_t // step)
     for offset in range(-window, window + 1):
-        expected = generate_totp(secret_b32, for_time=base_t + offset * step, step=step)
+        candidate_step = base_step + offset
+        expected = generate_totp(secret_b32, for_time=candidate_step * step, step=step)
         if hmac.compare_digest(code_clean, expected):
-            return True
-    return False
+            return True, candidate_step
+    return False, None
+
+
+def verify_totp(secret_b32: str, code: str, for_time: float = None, step: int = 30, window: int = 1) -> bool:
+    """Verify RFC 6238 TOTP code with ±window time-step tolerance."""
+    ok, _ = verify_totp_with_step(secret_b32, code, for_time=for_time, step=step, window=window)
+    return ok
 
 
 class DashboardAuthManager:
     """
-    Lightweight Auth + RBAC + TOTP MFA + JSONL Audit Logger.
+    Industry-standard OWASP Auth + RBAC + TOTP MFA + Brute-Force Lockout + Audit Logger.
     Roles:
       - viewer: read-only access to telemetry endpoints
-      - admin:  read + write access to configuration endpoints (requires MFA)
+      - admin:  read + write access to configuration endpoints (requires TOTP MFA)
     """
 
-    def __init__(self, audit_log_path: str = None):
+    def __init__(
+        self,
+        audit_log_path: str = None,
+        max_failures: int = None,
+        lockout_seconds: int = None,
+    ):
         self.secret_key = os.getenv("HECF_AUTH_SECRET_KEY") or secrets.token_hex(32)
         self.token_ttl_s = int(os.getenv("HECF_AUTH_TOKEN_TTL_S", "3600"))
         self.mfa_required = os.getenv("HECF_MFA_REQUIRED", "true").lower() == "true"
         self.public_read = os.getenv("HECF_DASHBOARD_PUBLIC_READ", "true").lower() == "true"
+        self.max_failures = (
+            max_failures if max_failures is not None else int(os.getenv("HECF_AUTH_MAX_FAILURES", "5"))
+        )
+        self.lockout_seconds = (
+            lockout_seconds if lockout_seconds is not None else int(os.getenv("HECF_AUTH_LOCKOUT_SECONDS", "300"))
+        )
         self.audit_log_path = audit_log_path or os.getenv(
             "HECF_AUDIT_LOG_PATH",
             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dashboard_audit.log"),
         )
 
-        # Initialize default users from environment variables
         admin_user = os.getenv("HECF_ADMIN_USER", "admin")
         admin_pass = os.getenv("HECF_ADMIN_PASSWORD", "hecf-admin-change-me")
-        # Default Base32 secret (for dev/test; override via HECF_ADMIN_TOTP_SECRET in production)
         admin_totp = os.getenv("HECF_ADMIN_TOTP_SECRET", "JBSWY3DPEHPK3PXP")
 
         viewer_user = os.getenv("HECF_VIEWER_USER", "viewer")
@@ -102,7 +121,44 @@ class DashboardAuthManager:
                 "totp_secret": None,
             },
         }
+        self._lock = threading.Lock()
         self._revoked_tokens = set()
+        # key (username, remote_addr) -> {"count": int, "locked_until": float}
+        self._failures = {}
+        # TOTP replay protection: username -> last accepted 30s time-step
+        self._last_totp_step = {}
+
+    def is_locked_out(self, username: str, remote_addr: str = "") -> tuple[bool, int]:
+        """Return (locked, retry_after_seconds) for OWASP brute-force protection."""
+        key = (username or "unknown", remote_addr or "")
+        now = time.time()
+        with self._lock:
+            rec = self._failures.get(key)
+            if not rec:
+                return False, 0
+            if rec["locked_until"] > now:
+                return True, max(1, int(rec["locked_until"] - now))
+            if rec["locked_until"] > 0 and rec["locked_until"] <= now:
+                # Lockout expired -> reset
+                self._failures.pop(key, None)
+            return False, 0
+
+    def record_failure(self, username: str, remote_addr: str = "") -> tuple[bool, int]:
+        """Increment failure counter; lock account/IP pair if max_failures reached."""
+        key = (username or "unknown", remote_addr or "")
+        now = time.time()
+        with self._lock:
+            rec = self._failures.setdefault(key, {"count": 0, "locked_until": 0.0})
+            rec["count"] += 1
+            if rec["count"] >= self.max_failures:
+                rec["locked_until"] = now + self.lockout_seconds
+                return True, self.lockout_seconds
+            return False, 0
+
+    def reset_failures(self, username: str, remote_addr: str = ""):
+        key = (username or "unknown", remote_addr or "")
+        with self._lock:
+            self._failures.pop(key, None)
 
     def authenticate(self, username: str, password: str) -> dict | None:
         user = self.users.get(username)
@@ -116,11 +172,21 @@ class DashboardAuthManager:
             "has_mfa": bool(user.get("totp_secret")),
         }
 
-    def verify_user_mfa(self, username: str, totp_code: str) -> bool:
+    def verify_user_mfa(self, username: str, totp_code: str, enforce_replay: bool = True) -> bool:
+        """Verify user's TOTP code with optional single-use replay protection per 30s step."""
         user = self.users.get(username)
         if not user or not user.get("totp_secret"):
             return False
-        return verify_totp(user["totp_secret"], totp_code)
+        ok, matched_step = verify_totp_with_step(user["totp_secret"], totp_code)
+        if not ok or matched_step is None:
+            return False
+        if enforce_replay:
+            with self._lock:
+                last_step = self._last_totp_step.get(username)
+                if last_step is not None and matched_step <= last_step:
+                    return False
+                self._last_totp_step[username] = matched_step
+        return True
 
     def issue_token(self, username: str, role: str, mfa_verified: bool = False) -> str:
         payload = {
@@ -135,8 +201,11 @@ class DashboardAuthManager:
         return f"{payload_b64}.{sig}"
 
     def verify_token(self, token: str) -> dict | None:
-        if not token or "." not in token or token in self._revoked_tokens:
+        if not token or "." not in token:
             return None
+        with self._lock:
+            if token in self._revoked_tokens:
+                return None
         try:
             payload_b64, sig = token.rsplit(".", 1)
             expected_sig = hmac.new(
@@ -153,7 +222,8 @@ class DashboardAuthManager:
 
     def revoke_token(self, token: str):
         if token:
-            self._revoked_tokens.add(token)
+            with self._lock:
+                self._revoked_tokens.add(token)
 
     def record_audit(
         self,
@@ -178,8 +248,9 @@ class DashboardAuthManager:
             "after": after,
         }
         try:
-            with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry) + "\n")
+            with self._lock:
+                with open(self.audit_log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry) + "\n")
         except OSError:
             pass
 

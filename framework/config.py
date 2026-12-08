@@ -28,9 +28,23 @@ EMA_ALPHA                = float(os.getenv("HECF_EMA_ALPHA", 0.2))
 # === Framework Overhead Target ===
 FRAMEWORK_OVERHEAD_TARGET = float(os.getenv("HECF_OVERHEAD_TARGET", 5.0))
 
-# === PSI Internal Guardrail Signal (Gap #10) ===
+# === PSI Internal Guardrail Signal & PSI-Guided AIMD Quota Controller ===
 PSI_ENABLED              = os.getenv("HECF_PSI_ENABLED", "true").lower() == "true"
 PSI_SOME_AVG10_THRESHOLD = float(os.getenv("HECF_PSI_THRESHOLD", 25.0))
+PSI_AIMD_ENABLED         = os.getenv("HECF_PSI_AIMD_ENABLED", "true").lower() == "true"
+PSI_AIMD_LOW_THRESHOLD   = float(os.getenv("HECF_PSI_AIMD_LOW", 5.0))
+PSI_AIMD_HIGH_THRESHOLD  = float(os.getenv("HECF_PSI_AIMD_HIGH", 15.0))
+PSI_AIMD_MIN_CORES       = float(os.getenv("HECF_PSI_AIMD_MIN_CORES", 0.30))
+PSI_AIMD_MAX_CORES       = float(os.getenv("HECF_PSI_AIMD_MAX_CORES", 0.85))
+PSI_AIMD_GUARDRAIL_CORES = float(os.getenv("HECF_PSI_AIMD_GUARDRAIL_CORES", 0.65))
+
+# === Dynamic Core Consolidation (cgroups v2 cpuset.cpus — Intel C6/C7 Deep Sleep) ===
+CORE_CONSOLIDATION_ENABLED       = os.getenv("HECF_CORE_CONSOLIDATION", "true").lower() == "true"
+CORE_CONSOLIDATION_EMA_THRESHOLD = float(os.getenv("HECF_CONSOLIDATION_EMA_THRESHOLD", 45.0))
+CORE_CONSOLIDATION_PIN_CPUS      = os.getenv("HECF_CONSOLIDATION_PIN_CPUS", "0")
+
+# === O(1) P2 Online Quantile Estimator (Jain & Chlamtac 1985) ===
+USE_P2_QUANTILE          = os.getenv("HECF_USE_P2_QUANTILE", "false").lower() == "true"
 
 # === Memory Soft-Brake (Gap #9) ===
 MEMORY_HIGH_RATIO        = float(os.getenv("HECF_MEMORY_HIGH_RATIO", 0.85))
@@ -88,9 +102,14 @@ SECURITY_ENABLED         = os.getenv("HECF_SECURITY_ENABLED", "true").lower() ==
 MICRO_FREEZE_ENABLED     = os.getenv("HECF_MICRO_FREEZE_ENABLED", "true").lower() == "true"
 MICRO_FREEZE_IDLE_TRIGGER_S  = float(os.getenv("HECF_MICRO_FREEZE_IDLE_S", 0.8))
 MICRO_FREEZE_MAX_DURATION_MS = float(os.getenv("HECF_MICRO_FREEZE_MAX_MS", 1000.0))
-# Timer mode: "async_timer" (non-blocking sub-second threading.Timer thaw at max_freeze_duration_ms)
-# or "tick_based" (thaw evaluated only on the main polling tick).
-MICRO_FREEZE_TIMER_MODE      = os.getenv("HECF_MICRO_FREEZE_TIMER_MODE", "async_timer").lower()
+# Timer mode:
+#   - "pulsed"      (default): SLA-safe duty-cycle freeze (400ms frozen / 100ms awake = 80% idle freeze,
+#                              worst-case wakeup delay <= 400ms < 500ms SLA)
+#   - "async_timer"          : single-shot non-blocking threading.Timer thaw at max_freeze_duration_ms
+#   - "tick_based"           : thaw evaluated only on the main polling tick
+MICRO_FREEZE_TIMER_MODE      = os.getenv("HECF_MICRO_FREEZE_TIMER_MODE", "pulsed").lower()
+MICRO_FREEZE_PULSE_FREEZE_MS = float(os.getenv("HECF_PULSE_FREEZE_MS", 400.0))
+MICRO_FREEZE_PULSE_THAW_MS   = float(os.getenv("HECF_PULSE_THAW_MS", 100.0))
 
 # === TCP Backlog (Layer 4 ext, §10.5) ===
 SOMAXCONN_MIN_HEADROOM   = int(os.getenv("HECF_SOMAXCONN_MIN", 4096))
