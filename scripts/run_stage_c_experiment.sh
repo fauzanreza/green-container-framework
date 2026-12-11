@@ -74,6 +74,16 @@ read_nr_throttled() {
 }
 
 apply_scenario2_limits() {
+    # Reset cpuset.cpus + cpu.max + cgroup.freeze before each run so previous full_hecf pinning never leaks
+    local cid
+    cid=$(docker inspect -f '{{.Id}}' "$TARGET" 2>/dev/null || echo "")
+    if [ -n "$cid" ]; then
+        local cg="/sys/fs/cgroup/system.slice/docker-${cid}.scope"
+        local max_cpu=$(( $(nproc 2>/dev/null || echo 4) - 1 ))
+        docker exec hecf sh -c "echo 'max 100000' > $cg/cpu.max" 2>/dev/null || true
+        docker exec hecf sh -c "echo '0' > $cg/cgroup.freeze" 2>/dev/null || true
+        docker exec hecf sh -c "echo '0-${max_cpu}' > $cg/cpuset.cpus" 2>/dev/null || true
+    fi
     # Enforce Scenario 2 host-constrained envelope (2 vCPU / 2 GB RAM) on target container
     if [ "$SCENARIO_PROFILE" = "scenario2_2vcpu_2gb" ]; then
         docker update --cpus="2.0" --memory="2g" --memory-swap="2g" "$TARGET" >/dev/null 2>&1 || true

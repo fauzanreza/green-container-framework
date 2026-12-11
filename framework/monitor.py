@@ -52,14 +52,16 @@ class Monitor:
         """
         now = time.time()
 
-        # === Read CPU ===
+        # === Read CPU (usage_usec + throttled_usec for self-throttling detection) ===
         try:
             with open(os.path.join(cgroup_path, "cpu.stat")) as f:
                 usage_usec = 0
+                throttled_usec = 0
                 for line in f:
                     if line.startswith("usage_usec"):
                         usage_usec = int(line.split()[1])
-                        break
+                    elif line.startswith("throttled_usec"):
+                        throttled_usec = int(line.split()[1])
         except OSError as e:
             logger.error("Failed reading cpu.stat for %s: %s", container_name, e)
             return None
@@ -95,6 +97,7 @@ class Monitor:
         return {
             "time": now,
             "usage_usec": usage_usec,
+            "throttled_usec": throttled_usec,
             "mem_usage": mem_usage,
             "mem_limit": mem_limit,
         }
@@ -127,27 +130,34 @@ class Monitor:
             logger.warning("All cgroup reads failed for %s, returning stale", container_name)
             return self._stale_result(container_name)
 
-        # Compute CPU percent from delta
+        # Compute CPU percent and cgroup self-throttling ratio from delta
         now = raw["time"]
         usage_usec = raw["usage_usec"]
+        throttled_usec = raw.get("throttled_usec", 0)
         mem_usage = raw["mem_usage"]
         mem_limit = raw["mem_limit"]
 
         prev = self._prev_stats.get(container_name)
-        self._prev_stats[container_name] = {"time": now, "usage_usec": usage_usec}
+        self._prev_stats[container_name] = {
+            "time": now, "usage_usec": usage_usec, "throttled_usec": throttled_usec,
+        }
 
         if prev:
             time_delta = now - prev["time"]
             usage_delta = (usage_usec - prev["usage_usec"]) / 1_000_000.0
+            throttled_delta = max(0, throttled_usec - prev.get("throttled_usec", 0)) / 1_000_000.0
             cpu_percent = (usage_delta / time_delta) * 100.0 if time_delta > 0 else 0.0
+            throttled_ratio = (throttled_delta / time_delta) if time_delta > 0 else 0.0
         else:
             cpu_percent = 0.0
+            throttled_ratio = 0.0
 
         mem_percent = (mem_usage / mem_limit) * 100.0 if mem_limit > 0 else 0.0
 
         return {
             "name": container_name,
             "cpu_percent": round(max(0.0, cpu_percent), 2),
+            "throttled_ratio": round(max(0.0, throttled_ratio), 4),
             "mem_percent": round(max(0.0, mem_percent), 2),
             "mem_usage": mem_usage,
             "mem_limit": mem_limit,

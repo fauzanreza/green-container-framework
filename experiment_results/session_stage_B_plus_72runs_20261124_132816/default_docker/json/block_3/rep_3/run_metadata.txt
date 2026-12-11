@@ -1,9 +1,0 @@
-Run ID       : rep3_b3_r57_default_docker
-Run Index    : 57 / 72
-Mode         : default_docker
-Workload     : json (bench-json)
-Block        : 3 / 6
-Replication  : 3 / 3
-Phase Dur    : 4m (4 phases: Idle, Steady, Microburst, Overload)
-Started At   : 2026-11-25 04:53:29
-Finished At  : 2026-11-25 05:09:41

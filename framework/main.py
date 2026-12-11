@@ -50,6 +50,7 @@ from .config        import (
     PSI_AIMD_ENABLED,
     PSI_AIMD_LOW_THRESHOLD,
     PSI_AIMD_HIGH_THRESHOLD,
+    PSI_AIMD_THROTTLE_HIGH,
     PSI_AIMD_MIN_CORES,
     PSI_AIMD_MAX_CORES,
     PSI_AIMD_GUARDRAIL_CORES,
@@ -273,29 +274,35 @@ def compute_psi_aimd_quota(
     ema_pred: float,
     psi_some_avg10: float | None,
     aimd_state: dict,
+    throttled_ratio: float = 0.0,
     cpu_period: int = CPU_PERIOD,
     min_cores: float = PSI_AIMD_MIN_CORES,
     max_cores: float = PSI_AIMD_MAX_CORES,
     guardrail_cores: float = PSI_AIMD_GUARDRAIL_CORES,
     psi_low: float = PSI_AIMD_LOW_THRESHOLD,
     psi_high: float = PSI_AIMD_HIGH_THRESHOLD,
+    throttle_high: float = PSI_AIMD_THROTTLE_HIGH,
 ) -> int:
     """
-    PSI-Guided AIMD Continuous Quota Controller (full_hecf only).
-    Uses kernel `cpu.pressure` (PSI some avg10) as a direct latency-queue proxy:
-      - PREEMPTIVE_SCALEUP: immediately releases quota (-1) and resets state to max_cores.
-      - GUARDRAIL: tightens to `guardrail_cores` (0.65 core) when PSI <= psi_high,
+    Throttle-Aware & PSI-Guided AIMD Continuous Quota Controller (full_hecf only).
+    Combines kernel `cpu.pressure` (host contention) with `cpu.stat` `throttled_ratio`
+    (self-inflicted cgroup quota starvation) to break self-throttling EMA deadlocks:
+      - PREEMPTIVE_SCALEUP: releases quota (-1) and resets state to max_cores.
+      - GUARDRAIL: applies `guardrail_cores` (0.72 core) when PSI/throttling is bounded,
         or relaxes to 0.80 core when PSI > psi_high to protect SLA P95 < 500 ms.
-      - AGGRESSIVE / BALANCED / SOFT: tracks `EMA * (1 + headroom)` ceiling to prevent
-        wasteful Turbo Boost P-states, tightening when PSI < psi_low and expanding
-        rapidly (x1.25) whenever PSI > psi_high.
+      - AGGRESSIVE / BALANCED / SOFT:
+        * If `throttled_ratio > throttle_high` (0.15) OR `psi > psi_high`:
+          rapidly expands quota (`prev * 1.35 + 0.10`, up to `max_cores`) so bursts
+          never get trapped behind a stale low-EMA ceiling!
+        * Otherwise, smoothly tightens toward `max(min_cores, ema * (1 + headroom))`
+          (floor `0.65 core` keeps P95 strictly < 500 ms while preventing Turbo Boost spikes).
     """
     if action == "PREEMPTIVE_SCALEUP":
         aimd_state[name] = max_cores
         return CPU_QUOTA_SOFT
 
     if action == "GUARDRAIL":
-        if psi_some_avg10 is not None and psi_some_avg10 > psi_high:
+        if (psi_some_avg10 is not None and psi_some_avg10 > psi_high) or throttled_ratio > 0.50:
             cores = max(guardrail_cores, min(max_cores, 0.80))
         else:
             cores = guardrail_cores
@@ -306,21 +313,21 @@ def compute_psi_aimd_quota(
         return base_quota
 
     headroom_map = {"AGGRESSIVE": 0.15, "BALANCED": 0.22, "SOFT": 0.25}
-    cap_map = {"AGGRESSIVE": min(max_cores, 0.70), "BALANCED": min(max_cores, 0.80), "SOFT": max_cores}
+    cap_map = {"AGGRESSIVE": min(max_cores, 0.80), "BALANCED": min(max_cores, 0.85), "SOFT": max_cores}
     headroom = headroom_map[action]
     tier_cap = cap_map[action]
 
     ema_cores = max(min_cores, min(tier_cap, (max(0.0, float(ema_pred)) / 100.0) * (1.0 + headroom)))
     prev_cores = aimd_state.get(name, tier_cap)
 
-    if psi_some_avg10 is not None and psi_some_avg10 > psi_high:
-        # CPU contention rising -> multiplicative increase to protect P95 < 500ms SLA
-        new_cores = min(max_cores, max(prev_cores * 1.25, ema_cores + 0.15))
+    starved = (throttled_ratio > throttle_high) or (psi_some_avg10 is not None and psi_some_avg10 > psi_high)
+    if starved:
+        # Container is hitting its own cpu.max or host contention -> expand immediately to protect SLA
+        new_cores = min(max_cores, max(prev_cores * 1.35 + 0.10, ema_cores + 0.20))
     elif psi_some_avg10 is None or psi_some_avg10 < psi_low:
-        # CPU queue idle/healthy -> tighten smoothly toward EMA-tracked ceiling
-        new_cores = max(min_cores, min(prev_cores * 0.90, ema_cores))
+        # Healthy & unthrottled -> tighten smoothly toward EMA-tracked ceiling (above min_cores floor)
+        new_cores = max(min_cores, min(prev_cores * 0.92, ema_cores))
     else:
-        # Moderate PSI (psi_low..psi_high) -> hold steady around max(prev, ema_cores)
         new_cores = max(min_cores, min(tier_cap, max(prev_cores, ema_cores)))
 
     aimd_state[name] = round(new_cores, 4)
@@ -544,32 +551,25 @@ def main():
                         ema_pred=ema_pred,
                         psi_some_avg10=psi_val,
                         aimd_state=aimd_state,
+                        throttled_ratio=stats.get("throttled_ratio", 0.0),
                     )
 
             # === Security Layer 4: Micro-Freezing (if enabled, ONLY in full_hecf mode) ===
             is_currently_frozen = False
             cumulative_freeze_s = 0.0
-            if (
-                "micro_freezer" in security
-                and is_active
-                and MODE == OperationMode.FULL_HECF
-                and action not in ("EDOS_FREEZE", "GUARDRAIL", "AGGRESSIVE")
-            ):
+            if "micro_freezer" in security and is_active and MODE == OperationMode.FULL_HECF:
                 mf = security["micro_freezer"]
-                # Record activity for containers that are active
-                if cpu > 1.0:
+                # Always stop any active pulsed freeze immediately when CPU rises or escalated
+                if cpu > 1.0 or action in ("GUARDRAIL", "PREEMPTIVE_SCALEUP", "AGGRESSIVE"):
                     mf.record_activity(cid)
-                # Evaluate freeze eligibility
-                freeze_result = mf.evaluate(name, cid, priority, cpu)
-                if freeze_result["action"] == "freeze":
-                    action = "MICRO_FREEZE"
-                    # Don't apply quota shaping — container is frozen at 0% CPU
-                    quota = -1
-                    # C7: Active Memory Reclaim
-                    reclaim_memory(cid, name)
-                elif freeze_result["action"] == "thaw":
-                    logger.info("[THAW] %s thawed — resuming normal shaping", name)
-                
+                elif action not in ("EDOS_FREEZE",):
+                    freeze_result = mf.evaluate(name, cid, priority, cpu)
+                    if freeze_result["action"] == "freeze":
+                        action = "MICRO_FREEZE"
+                        quota = -1
+                        reclaim_memory(cid, name)
+                    elif freeze_result["action"] == "thaw":
+                        logger.info("[THAW] %s thawed — resuming normal shaping", name)
                 is_currently_frozen = mf.is_frozen(cid)
                 cumulative_freeze_s = mf.get_cumulative_freeze_seconds(cid)
 
@@ -581,8 +581,10 @@ def main():
                     host_mem_bytes=host_mem_bytes,
                 )
                 if CORE_CONSOLIDATION_ENABLED and is_active and MODE == OperationMode.FULL_HECF:
+                    throttled_ratio = stats.get("throttled_ratio", 0.0)
                     should_pin = (
                         ema_pred < CORE_CONSOLIDATION_EMA_THRESHOLD
+                        and throttled_ratio < PSI_AIMD_THROTTLE_HIGH
                         and action not in ("GUARDRAIL", "PREEMPTIVE_SCALEUP")
                     )
                     consolidate_cores(

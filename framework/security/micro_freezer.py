@@ -217,9 +217,24 @@ class MicroFreezer:
 
                 if interrupted or stop_ev.is_set():
                     break
-                # Awake window so kernel TCP backlog drains within SLA
+                # Awake window so kernel TCP backlog drains within SLA;
+                # measure cgroup CPU usage delta during awake window to self-thaw in <100ms on traffic!
+                u0 = self._read_usage_usec(container_id)
                 if stop_ev.wait(thaw_s):
                     break
+                u1 = self._read_usage_usec(container_id)
+                if u0 is not None and u1 is not None:
+                    # >5% of 1 core active CPU during the awake window => real traffic arrived
+                    active_threshold_usec = max(2000, int(thaw_s * 1_000_000 * 0.05))
+                    if (u1 - u0) >= active_threshold_usec:
+                        with self._lock:
+                            if container_id in self._state:
+                                self._state[container_id]["last_activity"] = time.time()
+                        logger.info(
+                            "[PULSED-FREEZE] Traffic detected in awake window for %s (du=%d us) — auto-thawing",
+                            container_name, u1 - u0,
+                        )
+                        break
         finally:
             self._write_freeze_file(container_name, container_id, "0")
             with self._lock:
@@ -336,6 +351,24 @@ class MicroFreezer:
                         return int(line.split()[1]) == 1
         except (OSError, ValueError, IndexError):
             pass
+        return None
+
+    def _read_usage_usec(self, container_id: str) -> int | None:
+        """Read cgroup cpu.stat usage_usec for sub-second awake-window traffic detection."""
+        paths = [
+            f"/sys/fs/cgroup/system.slice/docker-{container_id}.scope/cpu.stat",
+            f"/sys/fs/cgroup/docker/{container_id}/cpu.stat",
+            f"/sys/fs/cgroup/system.slice/docker.service/docker-{container_id}.scope/cpu.stat",
+        ]
+        for p in paths:
+            if os.path.exists(p):
+                try:
+                    with open(p, "r") as f:
+                        for line in f:
+                            if line.startswith("usage_usec"):
+                                return int(line.split()[1])
+                except (OSError, ValueError, IndexError):
+                    return None
         return None
 
     def _get_events_path(self, container_id: str) -> str:

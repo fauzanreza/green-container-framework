@@ -115,8 +115,11 @@ reset_target_cgroup() {
     cid=$(docker inspect -f '{{.Id}}' "$TARGET" 2>/dev/null || echo "")
     if [ -n "$cid" ]; then
         local cg="/sys/fs/cgroup/system.slice/docker-${cid}.scope"
+        local max_cpu=$(( $(nproc 2>/dev/null || echo 4) - 1 ))
         docker exec hecf sh -c "echo 'max 100000' > $cg/cpu.max" 2>/dev/null || true
         docker exec hecf sh -c "echo '0' > $cg/cgroup.freeze" 2>/dev/null || true
+        # Reset cpuset.cpus ke seluruh core host agar pin dari full_hecf tidak bocor ke run berikutnya!
+        docker exec hecf sh -c "echo '0-${max_cpu}' > $cg/cpuset.cpus" 2>/dev/null || true
     fi
 }
 
@@ -151,16 +154,15 @@ for block in $(seq 1 6); do
         # 1. Reset state & Manipulation Check
         reset_target_cgroup
         echo '["bench-json"]' > "$GCF_DIR/targets.json"
-        # Tulis ulang header metrics.csv secara in-place agar csv.DictReader selalu punya nama kolom!
-        write_csv_header
         rm -f "$GCF_DIR"/locustfiles/results_*.csv "$GCF_DIR"/locustfiles/tmp_run_*.csv
         
-        # Set mode & recreate HECF
+        # Set mode & recreate HECF DULU, baru kosongkan metrics.csv agar container lama tidak membocorkan baris freeze_sec!
         export HECF_MODE="$mode"
         if ! HECF_MODE="$mode" docker compose -f "$COMPOSE_FILE" up -d --no-deps --force-recreate hecf >/dev/null 2>&1; then
             docker rm -f hecf >/dev/null 2>&1 || true
             HECF_MODE="$mode" docker compose -f "$COMPOSE_FILE" up -d --no-deps hecf
         fi
+        write_csv_header
         sleep 5
 
         # Manipulation check: pastikan bench-json merespons HTTP 200

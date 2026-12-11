@@ -1,0 +1,9 @@
+Run ID       : rep3_b3_r58_reactive_only
+Run Index    : 58 / 72
+Mode         : reactive_only
+Workload     : json (bench-json)
+Block        : 3 / 6
+Replication  : 3 / 3
+Phase Dur    : 4m (4 phases: Idle, Steady, Microburst, Overload)
+Started At   : 2026-12-11 13:27:59
+Finished At  : 2026-12-11 13:44:13

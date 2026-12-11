@@ -377,23 +377,64 @@ def test_p2_quantile_estimator_and_deque_tier_detector():
 
 def test_psi_aimd_quota_controller_tightens_and_protects_sla():
     aimd_state = {}
-    # 1. Low PSI (< 5.0) at 40% EMA -> tightens quota well below static 0.80 core
+    # 1. Low PSI (< 5.0), unthrottled, at 40% EMA -> tightens but never below SLA-safe 0.65 core floor
     q_low_psi = compute_psi_aimd_quota("c1", "BALANCED", 90000, ema_pred=40.0, psi_some_avg10=1.0, aimd_state=aimd_state)
-    assert 30000 <= q_low_psi <= 55000, f"Expected tightened quota ~48800, got {q_low_psi}"
+    assert q_low_psi == 65000, f"Expected SLA-safe floor 65000, got {q_low_psi}"
 
     # 2. High PSI (> 15.0) -> expands quota rapidly to protect SLA P95 < 500ms
     q_high_psi = compute_psi_aimd_quota("c1", "BALANCED", 90000, ema_pred=50.0, psi_some_avg10=22.0, aimd_state=aimd_state)
     assert q_high_psi > q_low_psi
 
-    # 3. GUARDRAIL with low PSI -> tighter 0.65 core; with high PSI -> relaxes to 0.80 core
+    # 3. GUARDRAIL with low PSI -> 0.74 core; with high PSI -> relaxes to 0.80 core
     q_gr_calm = compute_psi_aimd_quota("c1", "GUARDRAIL", 80000, ema_pred=85.0, psi_some_avg10=3.0, aimd_state=aimd_state)
     q_gr_hot = compute_psi_aimd_quota("c1", "GUARDRAIL", 80000, ema_pred=85.0, psi_some_avg10=25.0, aimd_state=aimd_state)
-    assert q_gr_calm == 65000
+    assert q_gr_calm == 74000
     assert q_gr_hot == 80000
 
     # 4. PREEMPTIVE_SCALEUP always returns unlimited (-1)
     q_pre = compute_psi_aimd_quota("c1", "PREEMPTIVE_SCALEUP", -1, ema_pred=60.0, psi_some_avg10=10.0, aimd_state=aimd_state)
     assert q_pre == -1
+
+
+def test_aimd_breaks_self_throttling_ema_deadlock():
+    """
+    Regression for Stage B+ 10-Dec P95=1333ms: CPU pinned at quota -> EMA == quota ->
+    ceiling never rises. With throttled_ratio feedback, quota must climb out of the trap
+    even when PSI is low and EMA is stale.
+    """
+    aimd_state = {"bench": 0.65}
+    quotas = []
+    for _ in range(3):
+        # Container saturates its own cpu.max (throttled 60% of wall time), EMA stuck ~30%
+        q = compute_psi_aimd_quota("bench", "AGGRESSIVE", 80000, ema_pred=30.0,
+                                   psi_some_avg10=2.0, aimd_state=aimd_state, throttled_ratio=0.60)
+        quotas.append(q)
+    assert quotas[0] > 65000, "Must expand on first throttled sample"
+    assert quotas[-1] >= 80000, f"Must reach tier cap quickly, got {quotas}"
+
+    # Once unthrottled and calm, it relaxes back toward the 0.65 floor (energy savings retained)
+    for _ in range(10):
+        q = compute_psi_aimd_quota("bench", "AGGRESSIVE", 80000, ema_pred=30.0,
+                                   psi_some_avg10=1.0, aimd_state=aimd_state, throttled_ratio=0.0)
+    assert q == 65000
+
+
+def test_monitor_reports_throttled_ratio(tmp_path, monkeypatch):
+    from framework.monitor import Monitor
+    cg = tmp_path
+    (cg / "memory.current").write_text("1000\n")
+    (cg / "memory.stat").write_text("inactive_file 0\n")
+    (cg / "memory.max").write_text("max\n")
+    stat = cg / "cpu.stat"
+    stat.write_text("usage_usec 0\nthrottled_usec 0\n")
+    m = Monitor()
+    monkeypatch.setattr(m, "_get_cgroup_path", lambda cid: str(cg))
+    m.get_stats("c", "id")
+    m._prev_stats["c"]["time"] -= 1.0  # simulate 1s elapsed
+    stat.write_text("usage_usec 300000\nthrottled_usec 500000\n")
+    s = m.get_stats("c", "id")
+    assert 0.4 <= s["throttled_ratio"] <= 0.6
+    assert 25.0 <= s["cpu_percent"] <= 35.0
 
 
 def test_cpuset_core_consolidation_pin_and_release(tmp_path, monkeypatch):
@@ -438,4 +479,34 @@ def test_micro_freezer_pulsed_duty_cycle_sla_safe(tmp_path, monkeypatch):
     assert mf.is_frozen("cid_p") is False
     assert freeze_file.read_text(encoding="utf-8").strip() == "0"
     assert mf.get_cumulative_freeze_seconds("cid_p") >= 0.06
+
+
+def test_micro_freezer_pulsed_auto_thaws_on_awake_window_cpu_traffic(tmp_path, monkeypatch):
+    """Verify pulsed freeze self-terminates within 1 awake window (<100ms) when CPU traffic arrives."""
+    freeze_file = tmp_path / "cgroup.freeze"
+    freeze_file.write_text("0", encoding="utf-8")
+
+    mf = MicroFreezer(
+        idle_trigger_seconds=0.01,
+        max_freeze_duration_ms=400.0,
+        dry_run=False,
+        timer_mode="pulsed",
+        pulse_freeze_ms=30.0,
+        pulse_thaw_ms=30.0,
+    )
+    monkeypatch.setattr(mf, "_get_freeze_path", lambda cid: str(freeze_file))
+    monkeypatch.setattr(mf, "_check_populated", lambda cid: True)
+
+    # Simulate rising usage_usec (10,000 us per read => >5% CPU during 30ms awake window)
+    counter = {"u": 0}
+    def _fake_usage(cid):
+        counter["u"] += 10_000
+        return counter["u"]
+    monkeypatch.setattr(mf, "_read_usage_usec", _fake_usage)
+
+    mf._state["cid_auto"] = {"frozen": False, "frozen_at": 0.0, "last_activity": time.time() - 2.0, "pulsing": False}
+    mf.evaluate("web", "cid_auto", priority=False, cpu_percent=0.0)
+    time.sleep(0.15)  # 1 freeze (30ms) + 1 awake (30ms) -> auto-thaw!
+    assert mf.is_frozen("cid_auto") is False
+    assert freeze_file.read_text(encoding="utf-8").strip() == "0"
 

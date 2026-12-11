@@ -1,0 +1,9 @@
+Run ID       : rep2_b6_r47_static_cap
+Run Index    : 47 / 72
+Mode         : static_cap
+Workload     : json (bench-json)
+Block        : 6 / 6
+Replication  : 2 / 3
+Phase Dur    : 4m (4 phases: Idle, Steady, Microburst, Overload)
+Started At   : 2026-12-11 10:25:45
+Finished At  : 2026-12-11 10:41:59
