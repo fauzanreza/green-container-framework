@@ -28,16 +28,16 @@ EMA_ALPHA                = float(os.getenv("HECF_EMA_ALPHA", 0.2))
 # === Framework Overhead Target ===
 FRAMEWORK_OVERHEAD_TARGET = float(os.getenv("HECF_OVERHEAD_TARGET", 5.0))
 
-# === PSI + Throttle-Aware AIMD Quota Controller (SLA P95 < 500ms safe) ===
+# === PSI + Throttle-Aware AIMD Quota Controller (SLA P95 < 500ms & Pareto-Optimal) ===
 PSI_ENABLED              = os.getenv("HECF_PSI_ENABLED", "true").lower() == "true"
 PSI_SOME_AVG10_THRESHOLD = float(os.getenv("HECF_PSI_THRESHOLD", 25.0))
 PSI_AIMD_ENABLED         = os.getenv("HECF_PSI_AIMD_ENABLED", "true").lower() == "true"
 PSI_AIMD_LOW_THRESHOLD   = float(os.getenv("HECF_PSI_AIMD_LOW", 5.0))
 PSI_AIMD_HIGH_THRESHOLD  = float(os.getenv("HECF_PSI_AIMD_HIGH", 15.0))
 PSI_AIMD_THROTTLE_HIGH   = float(os.getenv("HECF_PSI_AIMD_THROTTLE_HIGH", 0.15))
-PSI_AIMD_MIN_CORES       = float(os.getenv("HECF_PSI_AIMD_MIN_CORES", 0.65))
+PSI_AIMD_MIN_CORES       = float(os.getenv("HECF_PSI_AIMD_MIN_CORES", 0.80))
 PSI_AIMD_MAX_CORES       = float(os.getenv("HECF_PSI_AIMD_MAX_CORES", 0.95))
-PSI_AIMD_GUARDRAIL_CORES = float(os.getenv("HECF_PSI_AIMD_GUARDRAIL_CORES", 0.74))
+PSI_AIMD_GUARDRAIL_CORES = float(os.getenv("HECF_PSI_AIMD_GUARDRAIL_CORES", 0.80))
 
 # === Dynamic Core Consolidation (cgroups v2 cpuset.cpus — Intel C6/C7 Deep Sleep) ===
 CORE_CONSOLIDATION_ENABLED       = os.getenv("HECF_CORE_CONSOLIDATION", "true").lower() == "true"

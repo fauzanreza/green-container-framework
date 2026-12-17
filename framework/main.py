@@ -302,8 +302,8 @@ def compute_psi_aimd_quota(
         return CPU_QUOTA_SOFT
 
     if action == "GUARDRAIL":
-        if (psi_some_avg10 is not None and psi_some_avg10 > psi_high) or throttled_ratio > 0.50:
-            cores = max(guardrail_cores, min(max_cores, 0.80))
+        if (psi_some_avg10 is not None and psi_some_avg10 > psi_high) or throttled_ratio > 0.35:
+            cores = max(guardrail_cores, min(max_cores, 0.85))
         else:
             cores = guardrail_cores
         aimd_state[name] = cores
@@ -313,7 +313,7 @@ def compute_psi_aimd_quota(
         return base_quota
 
     headroom_map = {"AGGRESSIVE": 0.15, "BALANCED": 0.22, "SOFT": 0.25}
-    cap_map = {"AGGRESSIVE": min(max_cores, 0.80), "BALANCED": min(max_cores, 0.85), "SOFT": max_cores}
+    cap_map = {"AGGRESSIVE": min(max_cores, 0.85), "BALANCED": min(max_cores, 0.90), "SOFT": max_cores}
     headroom = headroom_map[action]
     tier_cap = cap_map[action]
 
@@ -619,7 +619,7 @@ def main():
                 f"{mem:.1f}",
                 tier_str,
                 action,
-                f"{energy_data['power_watt']:.1f}",
+                f"{energy_data['power_watt']:.3f}",
                 f"{energy_data['energy_kwh']:.9f}",
                 f"{ema_pred:.1f}",
                 f"{alpha:.3f}",
@@ -657,8 +657,9 @@ def main():
         if "micro_freezer" in security:
             security["micro_freezer"].cleanup(seen_container_ids)
 
-        # Force 10s polling during Spike/Escalated state to prevent slow de-escalation
-        if any(row[5] in ("GUARDRAIL", "AGGRESSIVE", "BALANCED", "EDOS_FREEZE") for row in csv_rows):
+        # Force 10s polling only under true high-load / emergency states (GUARDRAIL, EDOS_FREEZE,
+        # or CPU >= SAMPLING_CPU_THRESHOLD) so Steady/Burst don't triple Docker API overhead.
+        if any(row[5] in ("GUARDRAIL", "EDOS_FREEZE") for row in csv_rows):
             current_interval = SAMPLING_INTERVAL_HIGH
         else:
             current_interval = get_adaptive_interval(max_cpu_seen)

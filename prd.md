@@ -119,8 +119,8 @@ Full technical spec: `architecture.md` §3.
     (`MONITOR_RETRY_COUNT=1`, `MONITOR_RETRY_DELAY_MS=100`). If still failing, returns a
     stale marker (`stale: True`) so the control loop safely skips shaping rather than acting
     on corrupted data or terminated containers.
-  - **Adaptive Sampling:** 10s interval when CPU(t-1) ≥ 60% OR any container is in an escalated state
-    (`GUARDRAIL`, `AGGRESSIVE`, `BALANCED`, or `EDOS_FREEZE`); 30s otherwise.
+  - **Adaptive Sampling:** 10s interval when CPU(t-1) ≥ 60% OR any container is in an emergency state
+    (`GUARDRAIL` or `EDOS_FREEZE`); 30s otherwise (keeps Steady/Burst overhead ~0.22%).
 
 - **Layer 3: Hybrid Control Engine**
   - **3A. Guardrail:** emergency throttle if CPU > effective threshold OR RAM > 90% in ≥3 of last 5
@@ -138,7 +138,7 @@ Full technical spec: `architecture.md` §3.
   - **3C. Prediction:** Fixed-alpha EMA (`alpha = 0.2`), O(1) time and memory. Fine-tunes Guardrail
     threshold sensitivity ahead of time and provides the derivative signal.
   - **Symmetric Hysteresis:** tier transitions (up or down) require 3 consecutive samples (`TIER_HYSTERESIS_SAMPLES`). Revised from asymmetric 1/5 after experiments showed slow de-escalation held throttling too long and violated the Spike SLA.
-  - **PSI + Throttle-Aware AIMD Quota Controller:** combines `cpu.pressure` (`some avg10`) and `cpu.stat` `throttled_ratio` (`Δthrottled_usec / Δtime_usec`) to break self-throttling EMA deadlocks — expanding quota rapidly (up to `0.95 core`) whenever `throttled_ratio > 0.15` or `PSI > 15.0` to keep P95 < 500 ms, and tightening smoothly to an SLA-safe floor (`0.65 core`, Guardrail `0.74 core`) when healthy.
+  - **PSI + Throttle-Aware AIMD Quota Controller:** combines `cpu.pressure` (`some avg10`) and `cpu.stat` `throttled_ratio` (`Δthrottled_usec / Δtime_usec`) to shift the Energy–Latency Pareto frontier — expanding quota rapidly (up to `0.95 core`, or `0.85 core` under hot Guardrail) whenever `throttled_ratio > 0.15` or `PSI > 15.0` to keep P95 < 500 ms and match/beat `reactive_only` latency, while holding a non-starving `0.80 core` floor so Steady/Burst phases incur zero unnecessary throttling.
   - **Dynamic Core Consolidation (`cpuset.cpus`):** pins low/moderate-load unthrottled non-priority containers (`EMA < 60%` & `throttled_ratio < 0.15`) to a single core (`"0"`) so idle physical cores enter Intel C6/C7 deep sleep states, restoring all host CPUs immediately under load.
   - **Pre-emptive Scale-Up (Bounded Rising-Edge):** When Guardrail is normal, `action = PREEMPTIVE_SCALEUP` releases CPU quota (`quota = -1`) **only** when `spike_ratio > 1.5` AND rising-edge `0.5 < d(EMA)/dt <= 5.0`, capped at **`PREEMPTIVE_MAX_CYCLES = 2`** consecutive cycles followed by **`PREEMPTIVE_COOLDOWN_CYCLES = 3`** so Tier 1 (`AGGRESSIVE`) and Tier 2 (`BALANCED`) are never starved.
 

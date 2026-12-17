@@ -377,19 +377,19 @@ def test_p2_quantile_estimator_and_deque_tier_detector():
 
 def test_psi_aimd_quota_controller_tightens_and_protects_sla():
     aimd_state = {}
-    # 1. Low PSI (< 5.0), unthrottled, at 40% EMA -> tightens but never below SLA-safe 0.65 core floor
+    # 1. Low PSI (< 5.0), unthrottled, at 40% EMA -> tightens but never below Pareto-optimal 0.80 core floor
     q_low_psi = compute_psi_aimd_quota("c1", "BALANCED", 90000, ema_pred=40.0, psi_some_avg10=1.0, aimd_state=aimd_state)
-    assert q_low_psi == 65000, f"Expected SLA-safe floor 65000, got {q_low_psi}"
+    assert q_low_psi == 80000, f"Expected Pareto-optimal floor 80000, got {q_low_psi}"
 
     # 2. High PSI (> 15.0) -> expands quota rapidly to protect SLA P95 < 500ms
     q_high_psi = compute_psi_aimd_quota("c1", "BALANCED", 90000, ema_pred=50.0, psi_some_avg10=22.0, aimd_state=aimd_state)
     assert q_high_psi > q_low_psi
 
-    # 3. GUARDRAIL with low PSI -> 0.74 core; with high PSI -> relaxes to 0.80 core
+    # 3. GUARDRAIL with low PSI -> 0.80 core; with high PSI -> relaxes to 0.85 core
     q_gr_calm = compute_psi_aimd_quota("c1", "GUARDRAIL", 80000, ema_pred=85.0, psi_some_avg10=3.0, aimd_state=aimd_state)
     q_gr_hot = compute_psi_aimd_quota("c1", "GUARDRAIL", 80000, ema_pred=85.0, psi_some_avg10=25.0, aimd_state=aimd_state)
-    assert q_gr_calm == 74000
-    assert q_gr_hot == 80000
+    assert q_gr_calm == 80000
+    assert q_gr_hot == 85000
 
     # 4. PREEMPTIVE_SCALEUP always returns unlimited (-1)
     q_pre = compute_psi_aimd_quota("c1", "PREEMPTIVE_SCALEUP", -1, ema_pred=60.0, psi_some_avg10=10.0, aimd_state=aimd_state)
@@ -402,21 +402,21 @@ def test_aimd_breaks_self_throttling_ema_deadlock():
     ceiling never rises. With throttled_ratio feedback, quota must climb out of the trap
     even when PSI is low and EMA is stale.
     """
-    aimd_state = {"bench": 0.65}
+    aimd_state = {"bench": 0.80}
     quotas = []
     for _ in range(3):
         # Container saturates its own cpu.max (throttled 60% of wall time), EMA stuck ~30%
         q = compute_psi_aimd_quota("bench", "AGGRESSIVE", 80000, ema_pred=30.0,
                                    psi_some_avg10=2.0, aimd_state=aimd_state, throttled_ratio=0.60)
         quotas.append(q)
-    assert quotas[0] > 65000, "Must expand on first throttled sample"
-    assert quotas[-1] >= 80000, f"Must reach tier cap quickly, got {quotas}"
+    assert quotas[0] > 80000, "Must expand on first throttled sample"
+    assert quotas[-1] >= 95000, f"Must reach max_cores quickly, got {quotas}"
 
-    # Once unthrottled and calm, it relaxes back toward the 0.65 floor (energy savings retained)
+    # Once unthrottled and calm, it relaxes back toward the 0.80 floor (no Burst throttling!)
     for _ in range(10):
         q = compute_psi_aimd_quota("bench", "AGGRESSIVE", 80000, ema_pred=30.0,
                                    psi_some_avg10=1.0, aimd_state=aimd_state, throttled_ratio=0.0)
-    assert q == 65000
+    assert q == 80000
 
 
 def test_monitor_reports_throttled_ratio(tmp_path, monkeypatch):
